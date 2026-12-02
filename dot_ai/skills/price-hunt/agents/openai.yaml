@@ -1,0 +1,4 @@
+interface:
+  display_name: "Price Hunt"
+  short_description: "Find the cheapest way to buy a product across H-E-B, Walmart, Target and Amazon"
+  default_prompt: "Use $price-hunt to find the cheapest place to buy this."

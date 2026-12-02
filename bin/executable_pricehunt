@@ -1,0 +1,3 @@
+#!/bin/sh
+# pricehunt: shopping price comparison (H-E-B, Walmart, Target, Amazon). Code lives with its skill.
+exec "$HOME/.ai/skills/price-hunt/scripts/pricehunt.py" "$@"

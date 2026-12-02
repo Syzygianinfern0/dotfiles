@@ -21,6 +21,7 @@ The repo sets up two agents, [Claude Code](https://claude.com/claude-code) and [
 ~/bin/panel-ask                ← bin/executable_panel-ask (run a cross-family model panel)
 ~/bin/imagegen                 ← bin/executable_imagegen  (batch image generation, OpenAI + Gemini)
 ~/bin/webread                  ← bin/executable_webread   (read pages that block bots; HTTP → Camoufox → Wayback)
+~/bin/pricehunt               ← bin/executable_pricehunt (store price comparison; code in the price-hunt skill)
 ~/bin/share-chat              ← bin/executable_share-chat (agent session → share page, optional Netlify publish)
 ```
 
@@ -148,3 +149,11 @@ share-chat <id> --check                 # scan for secrets and emails
 share-chat <id> --publish [--redact S] [--turns 1-3] [--no-steps] [--title T]
 share-chat --list | share-chat <id> --unpublish
 ```
+
+## Price comparison (shopping)
+
+`~/bin/pricehunt` and the `price-hunt` skill find the cheapest way to buy a product at H-E-B, Walmart, Target and Amazon: the same item across stores, store-brand equivalents, a unit-price sort inside one store (per egg, per oz, per load), or the best pack size for a target quantity, after card rewards. The CLI fetches and does the arithmetic (`search`, `item`, `text`, `stores`, `rank`); the agent decides which listings are equivalent and checks the winners on their product pages. The code lives in the skill folder (`dot_ai/skills/price-hunt/scripts/`) and `~/bin/pricehunt` is a two-line wrapper.
+
+- **Stores:** H-E-B reads the page's `__NEXT_DATA__` with saved Imperva cookies (one headless Camoufox start when they expire), store set by cookie, brand filter `--heb-brand own|heb|<name>`. Walmart uses `curl_cffi` and `__NEXT_DATA__`; Walmart picks the store from the IP and it can't be overridden. Target calls its own `redsky` JSON API with no browser. Amazon uses headless Camoufox with a saved profile and fingerprint, delivery ZIP set like the site's own popover; it stops and reports when Amazon shows a bot-check page instead of clicking through it.
+- **Private data:** home store ids, ZIP, memberships and cards are in `~/.config/price-hunt/prefs.json`, never in the repo; `prefs.example.json` is the template.
+- **Limits:** read only (no carts, logins or clipped coupons), a few page loads per search, no proxies or CAPTCHA solving. Tested on the Mac only; on the servers the browser steps and Walmart's IP-based store are untested.

@@ -1,0 +1,17 @@
+{
+  "zip": "00000",
+  "state": "TX",
+  "stores": {
+    "heb":     {"home": "store name", "store_id": "find with: pricehunt stores heb <ZIP>"},
+    "walmart": {"home": "store name", "store_id": "find with: pricehunt stores walmart <ZIP>"},
+    "target":  {"home": "store name", "store_id": "find with: pricehunt stores target <ZIP>"},
+    "amazon":  {"home": "ships to the ZIP above", "store_id": null}
+  },
+  "other_stores": "check finalists at other nearby locations; mention only if notably cheaper",
+  "fulfillment_default": "in-store",
+  "memberships": {"amazon_prime": true, "subscribe_and_save": false},
+  "cards": [
+    {"name": "Example store card", "rewards": [{"where": ["amazon"], "pct": 5}], "default_pct": 1},
+    {"name": "Example rotating-category card", "rewards": [{"where": ["heb"], "pct": 5, "until": "2026-12-31"}], "default_pct": 1}
+  ]
+}

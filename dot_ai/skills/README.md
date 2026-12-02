@@ -7,7 +7,7 @@ To turn one on, add a one-line link file containing `../../.ai/skills/<name>`:
 - Claude: `private_dot_claude/skills/symlink_<name>`
 - Codex: `private_dot_codex/skills/symlink_<name>`
 
-Delete the link file to turn it off again. Currently linked (both agents): `with-the-power-of-friendship`, `netlify-publish`, `imagegen`, `weekly-report`, `webread`, `share-chat`.
+Delete the link file to turn it off again. Currently linked (both agents): `with-the-power-of-friendship`, `netlify-publish`, `imagegen`, `weekly-report`, `webread`, `share-chat`, `price-hunt`.
 
 | Skill | Origin | Notes |
 |---|---|---|
@@ -24,3 +24,4 @@ Delete the link file to turn it off again. Currently linked (both agents): `with
 | weekly-report | swarm5 Claude Code, 2026-11-16 | One-page LaTeX advisor report; reports live in `~/code/weekly-reports`; needs `latexmk`, `pdfinfo`, `chat2md` |
 | webread | Mac Claude Code, 2026-11-16 | Uses `~/bin/webread` (curl_cffi → headless Camoufox → Wayback); browser step needs no sudo but downloads Camoufox on first use |
 | share-chat | Mac Claude Code, 2026-11-22 | Uses `~/bin/share-chat` (renders a session as a ChatGPT-style page; `--publish` deploys to one Netlify site via `npx netlify-cli`); site ID and links in `~/.config/share-chat/config.json`, local site copy in `~/.local/share/share-chat/site` |
+| price-hunt | Mac Claude Code, 2026-12-02 | Uses `~/bin/pricehunt` (wrapper for `scripts/pricehunt.py` in the skill; H-E-B, Walmart, Target, Amazon adapters in `scripts/stores/`); private prefs (home store ids, ZIP, cards) in `~/.config/price-hunt/prefs.json`, template `prefs.example.json`; caches in `~/.cache/price-hunt/`. Mac only for now |
