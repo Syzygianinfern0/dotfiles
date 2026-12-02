@@ -23,6 +23,12 @@ From the request, settle these without asking unless one really changes the resu
 
 - **Mode:** exact product across stores, equivalents allowed (store brands, other brands of the same kind),
   one store sorted by unit price, or a target quantity (e.g. "about 5 lb", "a month of eggs").
+- **Store brands are on by default** for everyday staples (cleaning supplies, paper goods, bags and wraps,
+  laundry, pantry and grocery staples, OTC medicines): even when the user names a brand ("Clorox with bleach",
+  "Tide Original"), also find the store-brand equivalents (Great Value, Hill Country Fare / H-E-B, up&up / Good
+  & Gather, Amazon Basics, Equate) and show them as a second group. Skip it only when the user says so ("only
+  Tide", "name brand only"). For brand-specific products (hair care, cosmetics, niche brands) say "no store-brand
+  equivalent" instead of suggesting a different product.
 - **Comparison unit:** what the user actually consumes. Cleaner: fl oz. Eggs: per egg. Detergent: per load.
   Protein powder: per gram of protein (or per lb if they only care about the tub). Paper towels: per sheet.
 - **Equivalence rule:** what must match. Bleach cleaner: contains bleach, all-purpose spray (a bleach-free
@@ -53,8 +59,10 @@ $P search "all purpose cleaner with bleach spray" --out $S/q2.json        # gene
 $P search "eggs" --stores heb --limit 40 --out $S/eggs.json                # one store
 ```
 
-Put output files in the session scratchpad. Run an exact query (brand + product) and, when equivalents are
-allowed, a generic one, since store brands rarely show up for a brand-name query. A store that fails is reported
+Put output files in the session scratchpad. Run an exact query (brand + product) and, for the store-brand
+group, targeted store-brand queries: a brand-name or even a generic query rarely surfaces them. Use
+`--heb-brand own` for H-E-B, `--in-store` with "great value <product>" for Walmart, "up&up <product>" for Target,
+"amazon basics <product>" for Amazon (pass `--stores` to send each query only to its store). A store that fails is reported
 on stderr: say so in the answer instead of leaving it out silently. `--in-store` limits Walmart to items stocked
 at the store.
 
@@ -67,15 +75,19 @@ results. The filter is by brand, not product type, so still drop unrelated items
 
 ## 3. Pick the rows that qualify
 
-Read the rows (title, size_text, price, fulfillment, in_stock, deal_notes, sponsored) and choose the product ids
-that meet the equivalence rule. Drop ads that don't match, other product types, out-of-stock items (unless
+Read the rows (title, size_text, price, fulfillment, in_stock, deal_notes, sponsored) and decide what meets the
+equivalence rule. Select rows for `rank` with a title pattern rather than hand-typed ids, so no qualifying
+listing is lost: `--match` keeps every row whose brand+title matches, `--exclude` drops variants, and the rows
+it dropped are printed on stderr; read that list and add back with `--keep` anything that belongs (watch for
+short patterns hitting other words, e.g. "pac" also matches "pack"). Drop ads that don't match, other product types, out-of-stock items (unless
 nothing else exists), and marketplace sellers with odd prices. Note real differences the user may care about
 (scent, foam vs spray, refill without a trigger, pickup-only).
 
 ## 4. Rank
 
 ```bash
-$P rank q1.json q2.json --unit "fl oz" --keep ID1,ID2,...            # by unit price after card rewards
+$P rank q1.json --unit load --match "tide.*original" --exclude "downy|oxi|hygienic|pods|powder"   # pattern select
+$P rank q1.json q2.json --unit "fl oz" --keep ID1,ID2,...            # explicit ids (combine with --match)
 $P rank q1.json --unit "fl oz" --keep ... --want 96                   # cheapest way to get >= 96 fl oz
 $P rank eggs.json --unit egg                                          # single-store sort
 $P rank whey.json --unit "g protein" --units units.json --keep ...    # unit not on the label
@@ -107,8 +119,10 @@ A short ranked table (store, product, size, price, price after card, unit price,
 **Every product row must carry its link**: make the product name a Markdown link to the row's `url`
 (`[Great Value Tilapia 4 lb](https://...)`). The rank output prints each URL on the line under its row — when
 trimming CLI output for your own reading, don't drop those lines, or the links get lost from the answer.
-When useful, give the best name-brand option and the best store-brand option separately, and the cheapest entry
-price if it differs from the best unit price. Say what was excluded and why in a sentence, flag in-store-only vs
+Then the store-brand group (unless the user opted out): the best 2-4 equivalents as a second short table with
+links, and one line on the saving against the name brand (e.g. "Hill Country Fare saves 62% per oz"). Say how each
+equivalent differs if it isn't exact (scent, foam vs spray, how load counts compare across brands). Give the
+cheapest entry price too if it differs from the best unit price. Say what was excluded and why in a sentence, flag in-store-only vs
 online-only, and say if a store couldn't be checked.
 
 ## Store notes

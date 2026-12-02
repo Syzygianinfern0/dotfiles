@@ -10,7 +10,8 @@
   pricehunt item <product-url> [--store-id ID]          # verify one product page (price, unit price, stock)
   pricehunt text <product-url> [--grep "acetaminophen|guaifenesin"]  # full page text (Amazon too), e.g. drug facts
   pricehunt stores <heb|walmart|target|amazon> [ZIP]    # nearby store ids
-  pricehunt rank rows.json [rows2.json ...] [--unit "fl oz"] [--want 64] [--keep IDS] [--units FILE]
+  pricehunt rank rows.json [rows2.json ...] [--unit "fl oz"] [--want 64] [--match RE] [--exclude RE] [--keep IDS]
+                   [--units FILE]
                    [--sort unit|price|total] [--top 15] [--json]
 
 `search` prints/saves rows (one JSON object per listing, see SPEC.md). The agent reads them, decides which
@@ -273,9 +274,25 @@ def cmd_rank(a, prefs):
     for f in a.files:
         d = json.loads(Path(f).read_text())
         rows += d["rows"] if isinstance(d, dict) else d
-    if a.keep:
-        keep = set(a.keep.split(","))
-        rows = [r for r in rows if str(r.get("product_id")) in keep]
+    if a.keep or a.match or a.exclude:
+        keep = set(a.keep.split(",")) if a.keep else set()
+        mat = re.compile(a.match, re.I) if a.match else None
+        exc = re.compile(a.exclude, re.I) if a.exclude else None
+        text = lambda r: f"{r.get('brand') or ''} {r.get('title') or ''}"
+        kept, dropped = [], []
+        for r in rows:
+            pid = str(r.get("product_id"))
+            if pid in keep:  # an explicit id always stays
+                kept.append(r)
+            elif (mat is None and not keep or mat and mat.search(text(r))) and not (exc and exc.search(text(r))):
+                kept.append(r)
+            elif mat and mat.search(text(r)):
+                dropped.append(r)  # matched but excluded: listed so the agent can check nothing real was lost
+        if dropped:
+            seen_t = list(dict.fromkeys(f"{r['store']} {r.get('product_id')}: {r.get('title', '')[:70]}" for r in dropped))
+            print(f"--exclude dropped {len(seen_t)} matching rows (check none belong):\n  " + "\n  ".join(seen_t[:20])
+                  + ("\n  ..." if len(seen_t) > 20 else ""), file=sys.stderr)
+        rows = kept
     overrides = json.loads(Path(a.units).read_text()) if a.units else {}
     want_base = None
     if a.unit and overrides:
@@ -363,7 +380,10 @@ def main():
     tx.add_argument("--max-chars", type=int, default=30000)
     st = sub.add_parser("stores"); st.add_argument("store", choices=STORES); st.add_argument("zip", nargs="?")
     r = sub.add_parser("rank"); r.add_argument("files", nargs="+"); r.add_argument("--unit"); r.add_argument("--want", type=float)
-    r.add_argument("--keep"); r.add_argument("--units"); r.add_argument("--sort", default="auto",
+    r.add_argument("--keep", help="comma-separated product ids to rank (always kept)")
+    r.add_argument("--match", help="regex on brand+title (case-insensitive): keep every row that matches")
+    r.add_argument("--exclude", help="regex on brand+title: drop matching rows (dropped ones are listed on stderr)")
+    r.add_argument("--units"); r.add_argument("--sort", default="auto",
                                                                          choices=["auto", "unit", "price", "total"])
     r.add_argument("--top", type=int, default=15); r.add_argument("--json", action="store_true")
     r.add_argument("--show-all", action="store_true")
