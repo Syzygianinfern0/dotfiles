@@ -99,7 +99,7 @@ For the top 2-3, run `$P item <url>` to confirm price, size and stock at the hom
 stale, sponsored or for a different size). For H-E-B, Walmart and Target finalists, other nearby stores are
 worth a look only when the user asked or the margin is small: `$P stores heb` lists nearby store ids, then
 `$P search "<query>" --stores heb --store-id heb=<id>`. Mention another store only when it is clearly cheaper
-(roughly 10% or $1+), since it costs a separate trip.
+(roughly 10%, or a dollar or more), since it costs a separate trip.
 
 ## 6. Answer
 
@@ -119,7 +119,8 @@ online-only, and say if a store couldn't be checked.
   shown in deal_notes). First run of the day may open a headless browser for ~10 s; then cookies make searches
   fast. Unit prices are rounded to the cent.
 - **Walmart:** search rows often lack "in-store" in `fulfillment` even for items on the shelf; `item` shows
-  real store stock and aisle. Brand-name queries sometimes return very few Walmart rows; a generic query helps.
+  real store stock and aisle. With `--in-store`, rows marked `in_stock: false` can carry stale low prices for
+  bottles that are only sold by marketplace sellers: trust `item`, not the search card. Brand-name queries sometimes return very few Walmart rows; a generic query helps.
   Walmart picks the store from the IP address and can't be overridden, so check each row's
   `store_id` matches prefs (it will at home; not on a VPN or away). Eggs come with a per-oz unit price; the rank
   recomputes per egg from the title.

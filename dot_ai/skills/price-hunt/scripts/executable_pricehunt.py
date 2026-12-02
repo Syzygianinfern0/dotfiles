@@ -99,8 +99,9 @@ SIZE_RE = re.compile(
 PACK_RE = re.compile(r"(?:(\d+)\s*(?:-|\s)?\s*(?:pack|pk)\b|pack\s+of\s+(\d+)|(\d+)\s*[x×]\s*\d)", re.I)
 
 
-def parse_size(text: str | None) -> tuple[float, str, int] | None:
-    """'2 pack, 32 fl oz' -> (64.0, 'fl oz', 2) total quantity in base unit."""
+def parse_size(text: str | None, want: str | None = None) -> tuple[float, str, int] | None:
+    """'2 pack, 32 fl oz' -> (64.0, 'fl oz', 2) total quantity in base unit. With `want` (a base unit such as
+    "load"), a size in that unit wins over others in the same text ("125 fl oz, 100 Loads" -> 100 load)."""
     if not text:
         return None
     pack = 1
@@ -114,11 +115,18 @@ def parse_size(text: str | None) -> tuple[float, str, int] | None:
     if re.search(r"\d\s*(?:ml|oz|fl\s*oz)\s*/\s*\d+\s*(?:pk|pack)", text, re.I):
         pack = 1  # Target-style "5ml/2pk": the size is the total across the pack
     best = None
+    found = []
     for qty, unit in SIZE_RE.findall(text):
         nu = norm_unit(re.sub(r"\s+", " ", unit.lower()).replace("fl. oz", "fl oz"))
         if nu:
-            best = (float(qty) * nu[1], nu[0])
-            if nu[0] != "each":  # prefer volume/weight over a count in the same title
+            found.append((float(qty) * nu[1], nu[0]))
+    wanted = [f for f in found if want and f[1] == want]
+    if wanted:
+        best = wanted[0]
+    else:
+        for f in found:
+            best = f
+            if f[1] != "each":  # prefer volume/weight over a count in the same title
                 break
     if text and re.search(r"\bdozen\b", text, re.I) and not best:
         best = (12.0, "each")
@@ -135,6 +143,11 @@ def units_in_item(row: dict, want_base: str | None, overrides: dict) -> tuple[fl
         return float(overrides[pid]), want_base
     st, title = row.get("size_text") or "", row.get("title") or ""
     ps = parse_size(st) or parse_size(title)
+    if want_base and (not ps or ps[1] != want_base):  # a size in the asked-for unit anywhere beats another unit
+        alt = parse_size(st, want_base)
+        alt = alt if alt and alt[1] == want_base else parse_size(title, want_base)
+        if alt and alt[1] == want_base:
+            ps = alt
     if ps and ps[2] == 1:  # pack count may be only in the other field ("Twin Pack, 2.5 mL" / size "2 pk")
         both = parse_size(f"{title} | {st}")
         if both and both[2] > 1 and both[1] == ps[1]:
@@ -274,6 +287,9 @@ def cmd_rank(a, prefs):
     want = a.want * (conv[1] if conv else 1) if a.want else None
 
     seen, out = set(), []
+    # the same product can come back from two searches at different prices (Walmart's in-store search shows stale
+    # prices for marketplace-only items): look at in-stock rows first so they win the dedupe
+    rows = sorted(rows, key=lambda r: 0 if r.get("in_stock") is True else 1)
     for r in rows:
         key = (r.get("store"), str(r.get("product_id")), r.get("store_id"))
         if key in seen or r.get("price") in (None, 0):
