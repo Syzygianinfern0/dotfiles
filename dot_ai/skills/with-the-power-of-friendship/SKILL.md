@@ -50,7 +50,7 @@ adopted because "would materially change it" is the judgment that failed.)
   Keep it out of the repo unless the user wants the record kept.
 - Dispatcher: `panel-ask` (in `~/bin`). Every seat goes through it, whatever agent you are, so both hosts behave the same.
   `panel-ask seats` lists seats; `panel-ask run -h` shows options.
-- Seats: `opus` (claude:claude-opus-5-5), `fable` (claude:claude-fable-5-2), `astra` (codex:gpt-6-astra), `sol` (codex:gpt-6.1-sol). Others as
+- Seats: `opus` (claude:claude-opus-5-5), `fable` (claude:claude-fable-5-2), `astra` (codex:gpt-6.2-astra), `sol` (codex:gpt-6.2-sol). Others as
   `name=claude:<model>` or `name=codex:<model>`.
 - Panelists are read-only: Claude seats get only Read/Grep/Glob under `--restricted` with no MCP or skills; Codex seats
   run in the read-only sandbox without the user's config, MCP servers, plugins or apps. They can read the working

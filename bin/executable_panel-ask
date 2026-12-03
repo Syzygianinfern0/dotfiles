@@ -41,8 +41,8 @@ from pathlib import Path
 SEATS = {
     "opus": ("claude", "claude-opus-5-5"),
     "fable": ("claude", "claude-fable-5-2"),
-    "astra": ("codex", "gpt-6-astra"),
-    "sol": ("codex", "gpt-6.1-sol"),
+    "astra": ("codex", "gpt-6.2-astra"),
+    "sol": ("codex", "gpt-6.2-sol"),
 }
 DEFAULT = ["opus", "fable", "astra", "sol"]
 
