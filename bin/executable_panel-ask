@@ -5,25 +5,43 @@ Every seat, from either model family, goes through this one script, so the panel
 behaves the same whether the moderator is Claude Code or Codex. Files in the
 panel directory are the message bus.
 
-  panel-ask run  <panel-dir> <round> [seat ...]   run seats in parallel (default: all)
-  panel-ask label <panel-dir> <round>             assign/print anonymous labels for answers
-  panel-ask pack <panel-dir> <round>              build next-round briefs from answers
-  panel-ask seats                                 list known seats
+  panel-ask context <panel-dir> [src ...]          copy approved files into the panel's context/ and check them
+  panel-ask run  <panel-dir> <round> [seat ...]    run seats in parallel (default: all)
+  panel-ask label <panel-dir> <round>              assign/print anonymous labels for answers
+  panel-ask pack <panel-dir> <round>               build next-round briefs from answers
+  panel-ask memo-check <panel-dir>                 check memo.md for the required sections
+  panel-ask seats                                  list known seats
 
 Panel directory layout:
+  context/               the only files seats can read (copied in by `context`, or written by the moderator)
+  context.tsv            where each context entry came from
   round<N>.md            brief for round N (or round<N>_<seat>.md per seat)
   round<N+1>_head.md     moderator's next-round header, input to `pack`
   <seat>_r<N>.md         a seat's answer;  <seat>_r<N>.log  raw CLI output
+  <seat>_r<N>.flags      reads outside the seat's workspace, if any
   sessions.json          seat -> family, model, session id (round>1 resumes it)
-  labels.json            seat -> anonymous label (made by `pack`)
-  status.tsv             one line per seat run: round seat model status secs cost session
+  labels.json            seat -> anonymous label
+  status.tsv             one line per seat run: round seat model status secs cost session mode web words outside
 
 Seat specs: a known name (opus, fable, astra, sol) or name=family:model,
 e.g. luna=codex:gpt-6-luna.
 
-Isolation is not identical across families: Codex seats run in Codex's
-read-only sandbox; Claude seats run with --restricted and only Read/Grep/Glob
-(no shell, no web, no MCP, no skills).
+Workspace: seats work in a fresh copy of context/ at ~/.cache/panel-ask/ws/<id>/ (the
+same for every round so sessions resume). They never get the panel directory, so no
+seat can see another's answer before `pack` shows it.
+
+Isolation is not identical across families:
+- Claude seats run with --restricted and only Read/Grep/Glob (plus WebSearch/WebFetch
+  with --web): no shell, no MCP, no skills, no CLAUDE.md. Claude limits reads to the
+  workspace and any --add-dir.
+- Codex seats run under a Codex permission profile that can read system files, the
+  workspace and the codex package, and nothing else (home and temp folders are denied),
+  with their own CODEX_HOME per seat (~/.cache/panel-ask/homes/) holding only a link to
+  the login file: no AGENTS.md, skills, memories, config, MCP, plugins or apps. If the
+  profile fails (an older Codex), the seat reruns once in the basic read-only sandbox,
+  which can read any file, and status.tsv says sandbox=basic.
+- Both families' reads outside the workspace are flagged in <seat>_r<N>.flags (for
+  Codex, a heuristic scan of its shell commands).
 
 Web access is off for every seat unless --web is passed: then Claude seats also
 get WebSearch and WebFetch, and Codex seats get live web search (otherwise it is
@@ -34,7 +52,7 @@ LiteLLM's list prices (catalog cached for a day in ~/.cache/panel-ask/); "unknow
 if the model is not in the catalog. Both are API list-price figures, not what a
 subscription bills.
 """
-import argparse, json, os, random, re, subprocess, sys, threading, time, uuid
+import argparse, hashlib, json, os, random, re, shutil, subprocess, sys, threading, time, uuid
 from pathlib import Path
 
 # Exact model ids, not aliases, so status.tsv records which version answered. Update when models change.
@@ -48,15 +66,24 @@ DEFAULT = ["opus", "fable", "astra", "sol"]
 
 PREAMBLE = """You are one panelist in a deliberation; other independent analyses exist and you may see them in later rounds.
 Stay read-only: do not create, edit or delete files, run builds or experiments, or start other agents, models or panel skills.
-Investigate with reading and search only. Your final message is your answer and nothing else.
+Investigate with reading and search only. The files you may read are in your current working directory; do not look
+elsewhere on this machine. Your final message is your answer and nothing else.
 
 """
 
 lock = threading.Lock()
 
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "panel-ask"
 PRICE_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
-PRICE_CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "panel-ask" / "litellm-prices.json"
+PRICE_CACHE = CACHE / "litellm-prices.json"
+REAL_CODEX_HOME = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
 _catalog = None
+
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".DS_Store"}
+MAX_FILE = 5 * 1024 * 1024
+# Things in a context file that may point a seat at earlier panels or the panel's makeup.
+LEAK = re.compile(r"(memo\.md|round\d+(_\w+)?\.md|\b\w+_r\d+\.md|/panels?/|panel-ask|with-the-power-of-friendship|"
+                  r"\b(claude|anthropic|openai|gpt-[\w.]+|codex|opus|fable|astra)\b)", re.I)
 
 
 def price_catalog():
@@ -123,7 +150,250 @@ def save_json(p, d):
     tmp.replace(p)
 
 
-def run_seat(a, d, name, family, model, rnd, results):
+def panel_id(d):
+    return hashlib.sha1(str(d).encode()).hexdigest()[:10]
+
+
+def under(path, root):
+    try:
+        Path(path).resolve().relative_to(Path(root).resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+# ---------- context ----------
+
+MAX_FILES, MAX_TOTAL = 2000, 100 * 1024 * 1024
+
+
+def measure(src):
+    """Files and bytes copy_entry would take, stopping early once over the limits."""
+    if src.is_file():
+        return 1, src.stat().st_size
+    n = size = 0
+    for root, dirs, files in os.walk(src):
+        dirs[:] = [x for x in dirs if x not in SKIP_DIRS and not os.path.islink(os.path.join(root, x))]
+        for f in files:
+            fp = os.path.join(root, f)
+            if os.path.islink(fp):
+                continue
+            n += 1
+            size += os.path.getsize(fp)
+            if n > MAX_FILES or size > MAX_TOTAL:
+                return n, size
+    return n, size
+
+
+def copy_entry(src, dest, report):
+    if src.is_symlink():
+        report.append(f"skipped symlink {src}")
+        return
+    if src.is_dir():
+        for child in sorted(src.iterdir()):
+            if child.name in SKIP_DIRS:
+                continue
+            copy_entry(child, dest / child.name, report)
+        return
+    if src.stat().st_size > MAX_FILE:
+        report.append(f"skipped {src} ({src.stat().st_size // 1024 // 1024} MB > 5 MB)")
+        return
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dest)
+
+
+def scan_context(ctx):
+    """Warn about context lines that point at earlier panels, memos, or name models."""
+    hits = []
+    for f in sorted(ctx.rglob("*")):
+        if not f.is_file() or f.stat().st_size > MAX_FILE:
+            continue
+        try:
+            text = f.read_text()
+        except (UnicodeDecodeError, OSError):
+            continue
+        for i, line in enumerate(text.splitlines(), 1):
+            if LEAK.search(line):
+                hits.append(f"{f.relative_to(ctx)}:{i}: {line.strip()[:120]}")
+    return hits
+
+
+def cmd_context(a):
+    d = Path(a.dir).resolve()
+    ctx = d / "context"
+    ctx.mkdir(parents=True, exist_ok=True)
+    report = []
+    for s in a.src:
+        src = Path(s).expanduser().resolve()
+        if not src.exists():
+            sys.exit(f"panel-ask: {src} does not exist")
+        if under(d, src):
+            sys.exit(f"panel-ask: {src} contains the panel directory; copy specific files or subfolders instead")
+        if src == Path("/") or under(Path.home(), src):
+            sys.exit(f"panel-ask: {src} is the home folder or above it; copy specific files or subfolders instead")
+        if not a.force:
+            n, size = measure(src)
+            if n > MAX_FILES or size > MAX_TOTAL:
+                sys.exit(f"panel-ask: {src} has {n} files, {size // 1024 // 1024} MB (limit {MAX_FILES} files, "
+                         f"{MAX_TOTAL // 1024 // 1024} MB); pick the files that matter, or pass --force")
+        name = a.name if (a.name and len(a.src) == 1) else src.name
+        dest = ctx / name
+        if dest.exists():
+            sys.exit(f"panel-ask: context/{name} already exists; pass --name to copy it under another name")
+        copy_entry(src, dest, report)
+        with open(d / "context.tsv", "a") as f:
+            f.write(f"{name}\t{src}\n")
+    for r in report:
+        print(f"note: {r}", file=sys.stderr)
+    files = [f for f in sorted(ctx.rglob("*")) if f.is_file()]
+    total = sum(f.stat().st_size for f in files)
+    print(f"context/: {len(files)} files, {total // 1024} KB")
+    for f in files[:40]:
+        print(f"  {f.relative_to(ctx)}  ({f.stat().st_size // 1024} KB)")
+    if len(files) > 40:
+        print(f"  ... {len(files) - 40} more")
+    hits = scan_context(ctx)
+    if hits:
+        print(f"\nwarning: {len(hits)} line(s) may point at earlier panels or name models; remove or confirm each:", file=sys.stderr)
+        for h in hits[:30]:
+            print(f"  {h}", file=sys.stderr)
+        if len(hits) > 30:
+            print(f"  ... {len(hits) - 30} more", file=sys.stderr)
+
+
+def prepare_workspace(d):
+    """A fresh copy of context/ at a neutral, stable path (stable so Claude sessions resume)."""
+    ws = CACHE / "ws" / panel_id(d)
+    ws.parent.mkdir(parents=True, exist_ok=True)
+    if ws.exists():
+        for p in [ws, *ws.rglob("*")]:
+            if p.is_dir() and not p.is_symlink():
+                p.chmod(0o755)
+        shutil.rmtree(ws)
+    ctx = d / "context"
+    if ctx.is_dir():
+        shutil.copytree(ctx, ws, symlinks=False)
+        for p in ws.rglob("*"):
+            p.chmod(0o555 if p.is_dir() else 0o444)
+        ws.chmod(0o555)
+    else:
+        ws.mkdir(mode=0o555)
+    return ws
+
+
+def check_dir(p, d, what):
+    p = Path(p).expanduser().resolve()
+    home = Path.home().resolve()
+    if p in (Path("/"), home) or under(d, p):
+        sys.exit(f"panel-ask: {what} {p} is the home folder, the root, or contains the panel directory; "
+                 "use `panel-ask context` to give seats only the files they need")
+    return str(p)
+
+
+# ---------- Codex sandbox and home ----------
+
+def codex_binary():
+    """The real codex executable: a sandboxed helper re-executes it, and a symlink under the
+    (unreadable) home folder would fail."""
+    w = shutil.which("codex")
+    return os.path.realpath(w) if w else "codex"
+
+
+def codex_profile(ws, binary):
+    """A permission profile that lets the seat read only system files, its workspace and the codex
+    package, and denies temp folders where panels and scratchpads live."""
+    entries = {":minimal": "read", str(ws): "read"}
+    if os.path.isabs(binary):
+        pkg = Path(binary).parent.parent if Path(binary).parent.name == "bin" else Path(binary).parent
+        entries[str(pkg)] = "read"
+    import tempfile
+    for t in {"/tmp", "/private/tmp", "/var/tmp", "/private/var/folders", os.path.realpath(tempfile.gettempdir())}:
+        if os.path.isdir(t) and not under(ws, t):
+            entries[t] = "none"
+    body = ", ".join(f'"{k}"="{v}"' for k, v in entries.items())
+    return ["-c", 'default_permissions="panel"', "-c", f"permissions.panel.filesystem={{{body}}}"]
+
+
+def codex_home(d, seat):
+    h = CACHE / "homes" / panel_id(d) / seat
+    h.mkdir(parents=True, exist_ok=True)
+    link = h / "auth.json"
+    if not link.is_symlink():
+        link.unlink(missing_ok=True)
+        link.symlink_to(REAL_CODEX_HOME / "auth.json")
+    return h
+
+
+def sync_auth(h):
+    """If Codex replaced the auth.json link with a refreshed file, keep the newer login in the real home."""
+    link, real = h / "auth.json", REAL_CODEX_HOME / "auth.json"
+    if link.is_symlink() or not link.exists():
+        return
+    with lock:
+        try:
+            new, old = json.loads(link.read_text()), json.loads(real.read_text())
+            if str(new.get("last_refresh", "")) > str(old.get("last_refresh", "")):
+                tmp = real.with_name("auth.json.panel-ask.tmp")
+                shutil.copy2(link, tmp)
+                tmp.chmod(0o600)
+                tmp.replace(real)
+        except (ValueError, OSError) as e:
+            print(f"panel-ask: couldn't sync refreshed Codex login ({e}); left a copy in {link}", file=sys.stderr)
+            return
+        link.unlink()
+        link.symlink_to(real)
+
+
+# ---------- reads check ----------
+
+SYSTEM_PREFIXES = ("/usr/", "/bin/", "/sbin/", "/dev/", "/opt/homebrew/", "/System/", "/proc/self", "/etc/profile")
+PATHISH = re.compile(r"""(?<![\w.:/-])(\$\{?HOME\}?[^\s'"|;&<>()`]*|~[\w./-]*|/[\w.+@-][^\s'"|;&<>()`$]*|/(?=[\s'"]|$))""")
+
+
+def outside_reads(family, raw, allowed):
+    """Paths a seat touched outside its workspace (heuristic for Codex shell commands)."""
+    found = []
+
+    def bad(p):
+        if p.startswith("~") or p.startswith("$"):
+            return True
+        if p.startswith(SYSTEM_PREFIXES) or p == "/dev/null":
+            return False
+        return not any(under(p, r) for r in allowed)
+
+    for line in raw.splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        if family == "claude":
+            msg = ev.get("message") or {}
+            for b in msg.get("content") or [] if isinstance(msg, dict) else []:
+                if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") in ("Read", "Grep", "Glob"):
+                    inp = b.get("input") or {}
+                    for k in ("file_path", "path"):
+                        p = inp.get(k)
+                        if p and os.path.isabs(p) and bad(p):
+                            found.append(f"{b['name']} {p}")
+        else:
+            it = ev.get("item") or {}
+            if ev.get("type") == "item.completed" and it.get("type") == "command_execution":
+                cmd = str(it.get("command", ""))
+                for p in PATHISH.findall(cmd):
+                    if bad(p):
+                        found.append(f"{cmd[:160]}  [{p}]")
+                        break
+                else:
+                    if re.search(r"(^|[\s/'\"])\.\.(/|\s|$|['\"])", cmd):
+                        found.append(f"{cmd[:160]}  [..]")
+    return found
+
+
+# ---------- run ----------
+
+def run_seat(a, d, ws, name, family, model, rnd, results):
     brief = d / f"round{rnd}_{name}.md"
     if not brief.exists():
         brief = d / f"round{rnd}.md"
@@ -133,58 +403,85 @@ def run_seat(a, d, name, family, model, rnd, results):
     prev = sessions.get(name)
     resume = rnd > 1 and not a.fresh and prev and prev.get("model") == model and prev.get("session")
     prompt = brief.read_text() if resume else PREAMBLE + brief.read_text()
-    cwd = a.cwd or os.getcwd()
-    sid, cost = (prev["session"] if resume else None), "unknown"
+    cwd = a.cwd or str(ws)
+    sid, cost, env, home = (prev["session"] if resume else None), "unknown", os.environ.copy(), None
 
     if family == "claude":
         sid = sid or str(uuid.uuid4())
         cmd = ["claude", "-p", "--model", model, "--effort", a.effort,
                "--restricted", "--tools", "Read,Grep,Glob" + (",WebSearch,WebFetch" if a.web else ""), "--strict-mcp-config",
                "--disable-slash-commands", "--permission-prompts", "none",
-               "--output-format", "json", "--add-dir", str(d)]
+               "--output-format", "stream-json", "--verbose"]
         if a.web:
             cmd += ["--allowedTools", "WebSearch,WebFetch"]
         for x in a.add_dir:
             cmd += ["--add-dir", x]
         cmd += ["--resume", sid] if resume else ["--session-id", sid]
     else:
+        # Sessions made before per-seat homes live in the real home; resume them there.
+        if resume and not prev.get("own_home"):
+            home = None
+        else:
+            home = codex_home(d, name)
+            env["CODEX_HOME"] = str(home)
         effort = {"max": "xhigh"}.get(a.effort, a.effort)
         web = "live" if a.web else "disabled"
-        # Skip the user's config.toml (its MCP servers and plugins) and the ChatGPT apps connector, which
-        # has its own web search, so web access follows --web only. Auth still comes from CODEX_HOME.
+        # Skip config.toml (MCP servers, plugins) and the ChatGPT apps connector, which has its own web
+        # search, so web access follows --web only. The per-seat CODEX_HOME also drops AGENTS.md and skills.
         common = ["-m", model, "--skip-git-repo-check", "--json", "--ignore-user-config",
-                  "--disable", "apps", "--disable", "plugins", "-c", f'model_reasoning_effort="{effort}"',
-                  "-c", f'web_search="{web}"', "-o", str(out)]
-        if resume:
-            cmd = ["codex", "exec", "resume", sid] + common + ["-c", 'sandbox_mode="read-only"', "-"]
-        else:
-            cmd = ["codex", "exec", "-s", "read-only"] + common + ["-"]
+                  "--disable", "apps", "--disable", "plugins", "--disable", "memories",
+                  "-c", f'model_reasoning_effort="{effort}"', "-c", f'web_search="{web}"', "-o", str(out)]
+        binary = codex_binary()
+        strict = codex_profile(Path(cwd), binary)
+        basic = ["-c", 'sandbox_mode="read-only"'] if resume else ["-s", "read-only"]
+        head = [binary, "exec", "resume", sid] if resume else [binary, "exec", "-C", cwd]
+        cmd = head + common + strict + ["-"]
+        fallback = head + common + basic + ["-"]
 
     out.unlink(missing_ok=True)
-    t0, status = time.time(), "ok"
-    try:
-        with open(log, "w") as lf:
-            p = subprocess.run(cmd, input=prompt, text=True, stdout=lf, stderr=subprocess.STDOUT,
-                               cwd=cwd, timeout=a.timeout)
-        code = p.returncode
-    except subprocess.TimeoutExpired:
-        code, status = -1, "timeout"
-    except FileNotFoundError as e:
-        code, status = -1, f"missing-cli:{e.filename}"
+    t0, status, sandbox = time.time(), "ok", ("workspace-only" if family == "claude" else "strict")
+
+    def launch(c):
+        try:
+            with open(log, "w") as lf:
+                p = subprocess.run(c, input=prompt, text=True, stdout=lf, stderr=subprocess.STDOUT,
+                                   cwd=cwd, env=env, timeout=a.timeout)
+            return p.returncode, "ok"
+        except subprocess.TimeoutExpired:
+            return -1, "timeout"
+        except FileNotFoundError as e:
+            return -1, f"missing-cli:{e.filename}"
+
+    code, status = launch(cmd)
+    if family == "codex" and code != 0 and re.search(r"permission|sandbox|default_permissions|filesystem",
+                                                     log.read_text(errors="replace"), re.I) \
+            and not (out.exists() and out.read_text().strip()):
+        # This Codex can't run the read-limiting profile: run once in the basic read-only sandbox and say so.
+        shutil.copy2(log, log.with_suffix(".strict-failed.log"))
+        code, status = launch(fallback)
+        sandbox = "basic"
+    if home:
+        sync_auth(home)
     raw = log.read_text(errors="replace")
 
     if family == "claude":
-        try:
-            j = json.loads(raw.strip().splitlines()[-1])
-            sid = j.get("session_id", sid)
-            if j.get("total_cost_usd") is not None:
-                cost = f"{j['total_cost_usd']:.2f}"
-            if j.get("is_error"):
+        result = None
+        for line in raw.splitlines():
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(ev, dict) and ev.get("type") == "result":
+                result = ev
+        if result:
+            sid = result.get("session_id", sid)
+            if result.get("total_cost_usd") is not None:
+                cost = f"{result['total_cost_usd']:.2f}"
+            if result.get("is_error"):
                 status = "error"
-            out.write_text((j.get("result") or "").strip() + "\n")
-        except (ValueError, IndexError):
-            if status == "ok":
-                status = "error"
+            out.write_text((result.get("result") or "").strip() + "\n")
+        elif status == "ok":
+            status = "error"
     else:
         usage = {}
         for line in raw.splitlines():
@@ -209,15 +506,26 @@ def run_seat(a, d, name, family, model, rnd, results):
         status = f"exit{code}"
     if status == "ok" and (not out.exists() or not out.read_text().strip()):
         status = "empty"
+    words = len(out.read_text().split()) if out.exists() else 0
+    allowed = [cwd] + list(a.add_dir)
+    flags = outside_reads(family, raw, allowed)
+    flag_file = d / f"{name}_r{rnd}.flags"
+    if flags:
+        flag_file.write_text("\n".join(flags) + "\n")
+    else:
+        flag_file.unlink(missing_ok=True)
     secs = int(time.time() - t0)
     with lock:
         sessions = load_json(d / "sessions.json")
         if sid:
             sessions[name] = {"family": family, "model": model, "session": sid}
+            if home:
+                sessions[name]["own_home"] = str(home)
             save_json(d / "sessions.json", sessions)
         with open(d / "status.tsv", "a") as f:
-            f.write(f"{rnd}\t{name}\t{family}:{model}\t{status}\t{secs}\t{cost}\t{sid or '-'}\t{'resume' if resume else 'new'}\n")
-    results.append((name, status, secs, cost))
+            f.write(f"{rnd}\t{name}\t{family}:{model}\t{status}\t{secs}\t{cost}\t{sid or '-'}\t{'resume' if resume else 'new'}"
+                    f"\tweb={'on' if a.web else 'off'}\twords={words}\toutside={len(flags)}\tsandbox={sandbox}\n")
+    results.append((name, status, secs, cost, words, len(flags), sandbox))
 
 
 def cmd_run(a):
@@ -226,15 +534,30 @@ def cmd_run(a):
     for name, *_ in seats:
         if not (d / f"round{a.round}_{name}.md").exists() and not (d / f"round{a.round}.md").exists():
             sys.exit(f"panel-ask: no brief for round {a.round} (round{a.round}.md or round{a.round}_{name}.md) in {d}")
+    if a.cwd:
+        a.cwd = check_dir(a.cwd, d, "-C")
+    a.add_dir = [check_dir(x, d, "--add-dir") for x in a.add_dir]
+    ws = prepare_workspace(d)
+    if not (d / "context").is_dir() and not a.cwd:
+        print("panel-ask: no context/ in the panel directory; seats get an empty workspace", file=sys.stderr)
+    limit = a.words if a.words is not None else (700 if a.round == 1 else 500)
     results = []
-    threads = [threading.Thread(target=run_seat, args=(a, d, n, f, m, a.round, results)) for n, f, m in seats]
+    threads = [threading.Thread(target=run_seat, args=(a, d, ws, n, f, m, a.round, results)) for n, f, m in seats]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
     bad = 0
-    for name, status, secs, cost in sorted(results):
-        print(f"{name:8} {status:10} {secs:5}s  cost={cost}  -> {d / f'{name}_r{a.round}.md'}")
+    for name, status, secs, cost, words, outside, sandbox in sorted(results):
+        notes = []
+        if sandbox == "basic":
+            notes.append("Codex read-limiting profile failed; ran in the basic read-only sandbox (can read any file)")
+        if limit and words > limit * 1.3:
+            notes.append(f"over length: {words} words, limit ~{limit}")
+        if outside:
+            notes.append(f"{outside} read(s) outside the workspace, see {name}_r{a.round}.flags")
+        print(f"{name:8} {status:10} {secs:5}s  cost={cost}  words={words}  -> {d / f'{name}_r{a.round}.md'}"
+              + ("".join(f"\n         ! {n}" for n in notes)))
         bad += status != "ok"
     sys.exit(1 if bad else 0)
 
@@ -271,6 +594,10 @@ def cmd_pack(a):
         sys.exit(f"panel-ask: write {head} first (verified facts, crux index, instructions; may use {{SELF}})")
     answers, labels = answers_and_labels(d, a.round)
     tpl = head.read_text()
+    for line in tpl.splitlines():
+        if IDENTITY.search(line):
+            print(f"warning: {head.name} may reveal a model or family: {line.strip()[:100]}", file=sys.stderr)
+            break
     for name, text in answers.items():
         for line in text.splitlines():
             if IDENTITY.search(line):
@@ -286,36 +613,60 @@ def cmd_pack(a):
         print(dest)
 
 
+MEMO_SECTIONS = [
+    ("question", r"question"), ("recommendation", r"recommend"), ("confidence", r"confidence"),
+    ("verified facts", r"verified"), ("cruxes", r"crux"), ("minority reports", r"minority"),
+    ("changes of mind", r"change[sd]? of mind|changes of mind"), ("family splits", r"famil"),
+    ("cheapest next test", r"next test"), ("moderator's view", r"moderator"), ("provenance", r"provenance"),
+]
+
+
+def cmd_memo_check(a):
+    d = Path(a.dir).resolve()
+    memo = d / "memo.md"
+    if not memo.exists():
+        sys.exit(f"panel-ask: no memo.md in {d}")
+    heads = "\n".join(l for l in memo.read_text().splitlines() if l.lstrip().startswith(("#", "**")))
+    missing = [n for n, rx in MEMO_SECTIONS if not re.search(rx, heads, re.I)]
+    if re.search(r"\b(\d|one|two|three|four) of (\d|four|three)\b", memo.read_text(), re.I):
+        print("note: memo has an 'N of M' count; make sure it is not used as confidence")
+    if missing:
+        print("missing sections (write 'none' rather than leaving one out): " + ", ".join(missing))
+        sys.exit(1)
+    print("memo.md has every required section")
+
+
 def main():
     ap = argparse.ArgumentParser(prog="panel-ask", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("context", help="copy approved files or folders into the panel's context/ and check them")
+    c.add_argument("dir")
+    c.add_argument("src", nargs="*")
+    c.add_argument("--name", help="name inside context/ (one src only)")
+    c.add_argument("--force", action="store_true", help="allow more than 2000 files or 100 MB")
     r = sub.add_parser("run", help="run seats for a round, in parallel")
     r.add_argument("dir")
     r.add_argument("round", type=int)
     r.add_argument("seats", nargs="*")
-    r.add_argument("-C", "--cwd", help="directory panelists work in (default: current)")
-    r.add_argument("--add-dir", action="append", default=[], help="extra readable dir for Claude seats")
+    r.add_argument("-C", "--cwd", help="directory seats work in instead of the context/ copy (refused if it is home, / or contains the panel)")
+    r.add_argument("--add-dir", action="append", default=[], help="extra readable dir for Claude seats (same checks)")
     r.add_argument("--effort", default="high", choices=["low", "medium", "high", "xhigh", "max"])
     r.add_argument("--timeout", type=int, default=1800, help="seconds per seat (default 1800)")
     r.add_argument("--web", action="store_true", help="give every seat web access (Claude: WebSearch/WebFetch; Codex: live web search). Off by default")
     r.add_argument("--fresh", action="store_true", help="start new sessions instead of resuming")
+    r.add_argument("--words", type=int, help="flag answers over 1.3x this many words (default 700 in round 1, 500 later)")
     lb = sub.add_parser("label", help="assign and print anonymous labels for round N answers")
     lb.add_argument("dir")
     lb.add_argument("round", type=int)
     p = sub.add_parser("pack", help="build round N+1 briefs from round N answers")
     p.add_argument("dir")
     p.add_argument("round", type=int)
+    m = sub.add_parser("memo-check", help="check memo.md for the required sections")
+    m.add_argument("dir")
     sub.add_parser("seats", help="list known seats")
     a = ap.parse_args()
-    if a.cmd == "run":
-        cmd_run(a)
-    elif a.cmd == "pack":
-        cmd_pack(a)
-    elif a.cmd == "label":
-        cmd_label(a)
-    else:
-        for k, (f, m) in SEATS.items():
-            print(f"{k:8} {f}:{m}{'  (default)' if k in DEFAULT else ''}")
+    {"run": cmd_run, "pack": cmd_pack, "label": cmd_label, "context": cmd_context, "memo-check": cmd_memo_check}.get(
+        a.cmd, lambda _: [print(f"{k:8} {f}:{m}{'  (default)' if k in DEFAULT else ''}") for k, (f, m) in SEATS.items()])(a)
 
 
 if __name__ == "__main__":
