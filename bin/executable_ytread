@@ -1,0 +1,705 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["yt-dlp[default,curl-cffi]", "youtube-transcript-api>=1.2"]
+# ///
+"""ytread: search YouTube and read a video's details, transcript and comments, or pull still frames.
+
+  ytread search "query" [-n 15] [--within week|month|year] [--json]   # id | length | views | channel | title
+  ytread channel <url|@handle> [-n 30] [--json]  # a channel's uploads, newest first
+  ytread info <url|id>... [--json]               # title, channel, date, length, views, chapters, description
+  ytread comments <url|id>... [--max 500] [--sort top|new] [--creator] [--grep "camera|lens"] [--json]
+  ytread transcript <url|id> [--lang en] [--timestamps] [--max-chars N] [--local] [--paid]
+  ytread setup-local                             # Mac: build the local transcriber (VoiceInk's Parakeet engine)
+  ytread frames <url|id> 12:30 14:35 [-o dir] [--window 6] [--every 1] [--sheet]   # stills via short clips
+  ytread ask <url|id> "question" --paid [--start 6:00 --end 9:30] [--fps 1] [--low] [--model M]
+
+search/info/channel/frames use yt-dlp. transcript tries youtube-transcript-api, then yt-dlp's subtitles (YouTube
+blocks caption requests per IP after a handful of calls), then (free, Mac) downloads the audio and transcribes it
+locally with FluidAudio's Parakeet models, the engine VoiceInk uses, reusing VoiceInk's downloaded models. With
+--paid, Gemini transcribes when nothing else worked.
+
+PAID: `ask` and `transcript --paid` call the Gemini API, which costs the user money. Both refuse to run without
+--paid; the agent passes it only after the user has said yes in the current conversation. ask sends the video URL to the Gemini API, which watches the
+video itself (picture and sound), so it can answer about on-screen footage, charts and graded clips that the
+transcript never mentions, and works on videos with no captions.
+
+Gemini key: GEMINI_API_KEY (or GOOGLE_API_KEY) from the environment only (run it through `with-secret <purpose> --`).
+Exit codes: 0 ok; 2 nothing available (no transcript, video private/unavailable); 64 bad command line; 1 other errors.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+DEFAULT_MODEL = "gemini-flash-latest"
+try:
+    import yt_dlp  # noqa: F401
+    from yt_dlp.version import __version__ as _ytdlp_version
+    # uv keeps reusing the environment it built first, but YouTube breaks old yt-dlp every few weeks (and a stale
+    # copy fails like an IP block). Rebuild with the newest release once the installed one is a month old.
+    from datetime import date as _date
+    _y, _m, _d = (int(x) for x in _ytdlp_version.split(".")[:3])
+    if (_date.today() - _date(_y, _m, _d)).days > 30 and not os.environ.get("YTREAD_UPGRADED") and shutil.which("uv"):
+        print(f"ytread: yt-dlp {_ytdlp_version} is over a month old; updating it first", file=sys.stderr)
+        os.environ["YTREAD_UPGRADED"] = "1"
+        os.execvp("uv", ["uv", "run", "--upgrade", "--quiet", "--script", os.path.abspath(__file__), *sys.argv[1:]])
+except ImportError:
+    print("ytread: yt_dlp isn't importable. Run ytread as a command (it's a uv script: `ytread ...` or "
+          "`uv run --script ~/bin/ytread ...`), never `python3 ytread`. It also needs network access.", file=sys.stderr)
+    sys.exit(1)
+FLUID_REV = "ee78635d23d52379117554ba72358b65a0612447"  # the FluidAudio revision VoiceInk pins
+FLUID_SRC = Path.home() / ".local/src/FluidAudio"
+FLUID_CANDIDATES = [os.environ.get("YTREAD_FLUIDAUDIO", ""), str(FLUID_SRC / ".build/release/fluidaudiocli")]
+# Parakeet TDT v3 covers these; tdt-ja covers Japanese (its model downloads on first use).
+PARAKEET_V3 = set("bg hr cs da nl en et fi fr de el hu it lv lt mt pl pt ro sk sl es sv ru uk".split())
+ID_RE = re.compile(r"(?:v=|youtu\.be/|/shorts/|/live/|/embed/)([A-Za-z0-9_-]{11})")
+
+
+def die(msg: str, code: int = 1):
+    print(f"ytread: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def video_id(s: str) -> str:
+    s = s.strip()
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", s):
+        return s
+    m = ID_RE.search(s)
+    if not m:
+        die(f"not a YouTube video URL or id: {s}")
+    return m.group(1)
+
+
+def hms(sec) -> str:
+    if sec is None:
+        return "?"
+    sec = int(sec)
+    h, r = divmod(sec, 3600)
+    m, s = divmod(r, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def to_seconds(t: str) -> int:
+    parts = [float(p) for p in t.split(":")]
+    sec = 0.0
+    for p in parts:
+        sec = sec * 60 + p
+    return int(sec)
+
+
+def ytdlp(args: list[str]) -> subprocess.CompletedProcess:
+    base = [sys.executable, "-m", "yt_dlp", "--no-warnings", "--impersonate", "chrome"]
+    # yt-dlp-ejs ships with yt-dlp[default]; it needs a JS runtime. deno is the default; allow node too.
+    if not shutil.which("deno") and shutil.which("node"):
+        base += ["--js-runtimes", "node"]
+    return subprocess.run(base + args, capture_output=True, text=True)
+
+
+# ---------------------------------------------------------------- search / info
+
+def cmd_search(a):
+    if a.within:  # YouTube's own upload-date filter (yt-dlp ignores sort-by-date, but honours this)
+        from urllib.parse import quote_plus
+        sp = {"day": "EgQIAhAB", "week": "EgQIAxAB", "month": "EgQIBBAB", "year": "EgQIBRAB"}[a.within]
+        q = f"https://www.youtube.com/results?search_query={quote_plus(a.query)}&sp={sp}"
+    else:
+        q = f"ytsearch{a.n}:{a.query}"
+    p = ytdlp(["--flat-playlist", "--playlist-end", str(a.n), "-J", q])
+    if p.returncode != 0:
+        die(p.stderr.strip()[-500:] or "search failed")
+    entries = json.loads(p.stdout).get("entries") or []
+    rows = [{
+        "id": e.get("id"), "url": f"https://www.youtube.com/watch?v={e.get('id')}",
+        "title": e.get("title"), "channel": e.get("channel") or e.get("uploader") or "?",
+        "duration": e.get("duration"), "views": e.get("view_count"),
+    } for e in entries if e.get("id")]
+    if a.json:
+        print(json.dumps(rows, indent=1, ensure_ascii=False))
+        return
+    for r in rows:
+        v = f"{r['views']:,}" if r["views"] else "?"
+        print(f"{r['id']} | {hms(r['duration']):>7} | {v:>11} views | {r['channel']} | {r['title']}")
+    print("(search results have no upload dates; `ytread info <ids>` has them)",
+          file=sys.stderr)
+
+
+def cmd_channel(a):
+    url = a.channel
+    if url.startswith("@"):
+        url = f"https://www.youtube.com/{url}"
+    if not re.search(r"/(videos|shorts|streams)/?$", url):
+        url = url.rstrip("/") + "/videos"
+    p = ytdlp(["--flat-playlist", "--playlist-end", str(a.n), "-J", url])
+    if p.returncode != 0:
+        die(p.stderr.strip()[-500:] or "channel listing failed", 2)
+    d = json.loads(p.stdout)
+    rows = [{"id": e.get("id"), "title": e.get("title"), "duration": e.get("duration"),
+             "views": e.get("view_count")} for e in d.get("entries") or [] if e.get("id")]
+    if a.json:
+        print(json.dumps({"channel": d.get("channel") or d.get("title"), "videos": rows}, indent=1, ensure_ascii=False))
+        return
+    print(f"# {d.get('channel') or d.get('title')} — newest first", file=sys.stderr)
+    for r in rows:
+        v = f"{r['views']:,}" if r["views"] else "?"
+        print(f"{r['id']} | {hms(r['duration']):>7} | {v:>11} views | {r['title']}")
+
+
+def fetch_info(vid: str) -> dict:
+    p = ytdlp(["--skip-download", "-J", f"https://www.youtube.com/watch?v={vid}"])
+    if p.returncode != 0:
+        err = p.stderr.strip().splitlines()[-1] if p.stderr.strip() else "unknown error"
+        raise RuntimeError(err)
+    return json.loads(p.stdout)
+
+
+def cmd_info(a):
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(s):
+        vid = video_id(s)
+        try:
+            return vid, fetch_info(vid), None
+        except RuntimeError as e:
+            return vid, None, e
+
+    out, failed = [], 0
+    with ThreadPoolExecutor(max_workers=4) as pool:  # each lookup is ~10 s of waiting on YouTube
+        results = list(pool.map(one, a.videos))
+    for vid, d, err in results:
+        if err:
+            print(f"ytread: {vid}: {err}", file=sys.stderr)
+            failed += 1
+            continue
+        langs_manual = sorted((d.get("subtitles") or {}).keys())
+        langs_auto = [k for k in (d.get("automatic_captions") or {}) if "-" not in k or k.endswith("-orig")]
+        r = {
+            "id": vid, "url": f"https://www.youtube.com/watch?v={vid}", "title": d.get("title"),
+            "channel": d.get("channel"), "channel_url": d.get("uploader_url") or d.get("channel_url"),
+            "upload_date": d.get("upload_date"), "duration": d.get("duration"),
+            "views": d.get("view_count"), "likes": d.get("like_count"), "language": d.get("language"),
+            "chapters": [{"start": c.get("start_time"), "title": c.get("title")} for c in d.get("chapters") or []],
+            "manual_subs": langs_manual, "has_auto_captions": bool(langs_auto),
+            "description": d.get("description") or "",
+        }
+        out.append(r)
+    if a.json:
+        print(json.dumps(out, indent=1, ensure_ascii=False))
+    else:
+        for r in out:
+            dt = r["upload_date"] or "?"
+            dt = f"{dt[:4]}-{dt[4:6]}-{dt[6:]}" if len(dt) == 8 else dt
+            v = f"{r['views']:,}" if r["views"] else "?"
+            print(f"=== {r['id']} | {r['channel']} | {dt} | {hms(r['duration'])} | {v} views | lang {r['language']}")
+            print(f"Title: {r['title']}")
+            print(f"Channel: {r['channel_url']}")
+            if r["chapters"]:
+                print("Chapters:")
+                for c in r["chapters"]:
+                    print(f"  {hms(c['start'])}  {c['title']}")
+            subs = ", ".join(r["manual_subs"]) or "none"
+            print(f"Captions: manual [{subs}], auto {'yes' if r['has_auto_captions'] else 'no'}")
+            desc = r["description"]
+            if a.desc_chars and len(desc) > a.desc_chars:
+                desc = desc[: a.desc_chars] + " …"
+            print(f"Description:\n{desc}\n")
+    if failed and not out:
+        sys.exit(2)
+
+
+# ---------------------------------------------------------------- comments
+
+def fetch_comments(vid: str, n: int, sort: str) -> dict:
+    # max_comments = total, parents, replies, replies-per-thread
+    p = ytdlp(["--skip-download", "--write-comments", "-J", "--extractor-args",
+               f"youtube:comment_sort={sort};max_comments={n},all,{n},20", f"https://www.youtube.com/watch?v={vid}"])
+    if p.returncode != 0 or not p.stdout.strip():
+        raise RuntimeError((p.stderr.strip().splitlines() or ["comment download failed"])[-1])
+    d = json.loads(p.stdout)
+    return {"id": vid, "title": d.get("title"), "channel": d.get("channel"), "total": d.get("comment_count"),
+            "comments": d.get("comments") or []}
+
+
+def cmd_comments(a):
+    from concurrent.futures import ThreadPoolExecutor
+
+    vids = [video_id(v) for v in a.videos]
+    pat = re.compile(a.grep, re.I) if a.grep else None
+
+    def one(v):
+        try:
+            return fetch_comments(v, a.max, a.sort), None
+        except RuntimeError as e:
+            return {"id": v}, e
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(one, vids))
+    out_json, grand = [], {"fetched": 0, "match": 0, "match_answered": 0, "creator": 0}
+    for d, err in results:
+        if err:
+            print(f"ytread: {d['id']}: {err}", file=sys.stderr)
+            continue
+        cs = d["comments"]
+        by_id = {c.get("id"): c for c in cs}
+        kids: dict = {}
+        for c in cs:
+            if c.get("parent") not in (None, "root"):
+                kids.setdefault(c["parent"], []).append(c)
+        roots = [c for c in cs if c.get("parent") in (None, "root")]
+        mine = lambda c: bool(c.get("author_is_uploader"))
+
+        def thread_text(r):
+            return " ".join([r.get("text", "")] + [k.get("text", "") for k in kids.get(r.get("id"), [])])
+
+        def creator_replies(r):
+            return [k for k in kids.get(r.get("id"), []) if mine(k)]
+
+        if pat:
+            sel = [r for r in roots if pat.search(thread_text(r))]
+        elif a.creator:
+            sel = [r for r in roots if mine(r) or creator_replies(r)]
+        else:  # pinned, creator threads, then the most-liked
+            key = [r for r in roots if r.get("is_pinned") or mine(r) or creator_replies(r)]
+            rest = sorted((r for r in roots if r not in key), key=lambda r: -(r.get("like_count") or 0))
+            sel = key + rest[: a.top]
+        if a.creator and pat:
+            sel = [r for r in sel if mine(r) or creator_replies(r)]
+        answered = [r for r in sel if creator_replies(r)]
+        ncreator = sum(1 for c in cs if mine(c))
+        grand["fetched"] += len(cs)
+        grand["creator"] += ncreator
+        if pat:
+            grand["match"] += len(sel)
+            grand["match_answered"] += len(answered)
+        if a.json:
+            out_json.append({**{k: d[k] for k in ("id", "title", "channel", "total")}, "fetched": len(cs),
+                             "threads": [{"comment": r, "replies": kids.get(r.get("id"), [])} for r in sel]})
+            continue
+        print(f"=== {d['id']} | {d['channel']} | {d['title']}")
+        print(f"    {len(cs)} comments fetched (of {d['total'] or '?'}), {ncreator} by the creator"
+              + (f"; {len(sel)} threads match, {len(answered)} with a reply from the creator" if pat else ""))
+        for r in sel:
+            tag = "PINNED " if r.get("is_pinned") else ""
+            who = "CREATOR" if mine(r) else (r.get("author") or "?")
+            text = re.sub(r"\s+", " ", r.get("text", ""))
+            text = text if mine(r) else text[: a.chars]  # the creator's own words in full
+            print(f"  - {tag}[{who}, {r.get('like_count') or 0} likes] {text}")
+            show = creator_replies(r) if not pat else [k for k in kids.get(r.get("id"), [])
+                                                       if mine(k) or pat.search(k.get("text", ""))]
+            for k in show[:5]:
+                kt = re.sub(r"\s+", " ", k.get("text", ""))
+                kt = kt if mine(k) else kt[: a.chars]
+                print(f"      ↳ [{'CREATOR' if mine(k) else k.get('author') or '?'}] {kt}")
+        print()
+    if a.json:
+        print(json.dumps(out_json, indent=1, ensure_ascii=False))
+    msg = f"ytread: {grand['fetched']} comments from {len(vids)} video(s), {grand['creator']} by the creator"
+    if pat:
+        msg += f"; {grand['match']} threads match /{a.grep}/, {grand['match_answered']} answered by the creator"
+    print(msg, file=sys.stderr)
+    if not grand["fetched"]:
+        sys.exit(2)
+
+
+# ---------------------------------------------------------------- transcript
+
+def transcript_api(vid: str, langs: list[str]):
+    from youtube_transcript_api import YouTubeTranscriptApi
+
+    api = YouTubeTranscriptApi()
+    tl = api.list(vid)
+    chosen, translated = None, False
+    try:
+        chosen = tl.find_transcript(langs)
+    except Exception:
+        avail = list(tl)
+        if not avail:
+            raise
+        first = avail[0]
+        if first.is_translatable and langs:
+            try:
+                chosen, translated = first.translate(langs[0]), True
+            except Exception:
+                chosen = first
+        else:
+            chosen = first
+    fetched = chosen.fetch()
+    segs = [(s.start, s.text) for s in fetched]
+    label = f"{chosen.language_code}{' (auto)' if chosen.is_generated else ''}{' translated' if translated else ''}"
+    return segs, label
+
+
+def transcript_ytdlp(vid: str, langs: list[str], tmp: Path):
+    tmp.mkdir(parents=True, exist_ok=True)
+    sl = ",".join(langs + [f"{l}.*" for l in langs] + [".*-orig"])
+    p = ytdlp(["--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", sl, "--sub-format", "vtt",
+               "--sleep-subtitles", "2", "-o", str(tmp / "%(id)s.%(ext)s"), f"https://www.youtube.com/watch?v={vid}"])
+    files = sorted(tmp.glob(f"{vid}*.vtt"))
+    if not files:
+        raise RuntimeError((p.stderr.strip().splitlines() or ["no subtitles"])[-1])
+    segs, seen, t = [], set(), 0.0
+    for line in files[0].read_text(errors="replace").splitlines():
+        m = re.match(r"(\d+):(\d+):(\d+)\.\d+ -->", line) or re.match(r"(\d+):(\d+)\.\d+ -->", line)
+        if m:
+            g = [int(x) for x in m.groups()]
+            t = g[0] * 3600 + g[1] * 60 + g[2] if len(g) == 3 else g[0] * 60 + g[1]
+            continue
+        text = re.sub(r"<[^>]+>", "", line).strip()
+        if not text or text.startswith(("WEBVTT", "Kind:", "Language:")) or text in seen:
+            continue
+        seen.add(text)
+        segs.append((t, text))
+    return segs, files[0].name.split(".")[-2]
+
+
+def fluid_cli() -> str | None:
+    for c in FLUID_CANDIDATES:
+        if c and os.access(c, os.X_OK):
+            return c
+    return shutil.which("fluidaudiocli")
+
+
+def transcript_local(vid: str, tmp: Path):
+    """Download the audio and transcribe it on this machine (free). Returns segments, label."""
+    cli = fluid_cli()
+    if not cli:
+        raise RuntimeError("local transcriber not built (Mac only): run `ytread setup-local` once")
+    tmp.mkdir(parents=True, exist_ok=True)
+    p = ytdlp(["-f", "ba[ext=m4a]/ba", "--no-simulate", "-O", "%(language)s", "-o", str(tmp / "a.%(ext)s"),
+               f"https://www.youtube.com/watch?v={vid}"])
+    lang = (p.stdout.strip().splitlines() or ["NA"])[-1].split("-")[0].lower()
+    audio = next(iter(sorted(tmp.glob("a.*"))), None)
+    if not audio:
+        raise RuntimeError("audio download failed: " + ((p.stderr.strip().splitlines() or ["?"])[-1]))
+    if lang in ("", "na", "none") or lang in PARAKEET_V3:
+        model = "v3"
+    elif lang == "ja":
+        model = "tdt-ja"
+    else:
+        raise RuntimeError(f"video language '{lang}' isn't supported by the local models "
+                           "(Parakeet: 25 European languages + Japanese)")
+    wav = tmp / "a16k.wav"
+    subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(audio), "-ac", "1", "-ar", "16000",
+                    str(wav)], check=True)
+    out = tmp / "t.json"
+    q = subprocess.run([cli, "transcribe", str(wav), "--model-version", model, "--output-json", str(out)],
+                       capture_output=True, text=True)
+    if not out.exists():
+        raise RuntimeError("local transcription failed: " + ((q.stderr.strip() or q.stdout.strip()).splitlines() or ["?"])[-1])
+    d = json.loads(out.read_text())
+    words = d.get("wordTimings") or []
+    if words:
+        segs, cur, t0 = [], [], words[0]["startTime"]
+        for w in words:
+            cur.append(w["word"])
+            if w["word"].endswith((".", "?", "!")) or len(cur) >= 25:
+                segs.append((t0, " ".join(cur)))
+                cur = []
+                t0 = None
+            elif t0 is None:
+                t0 = w["startTime"]
+            if t0 is None:
+                t0 = w["endTime"]
+        if cur:
+            segs.append((t0, " ".join(cur)))
+    else:
+        segs = [(0, d.get("text", ""))]
+    return segs, f"{lang if lang not in ('', 'na') else '?'} (local Parakeet {model}, not YouTube captions)"
+
+
+def cmd_setup_local(a):
+    if sys.platform != "darwin":
+        die("the local transcriber (FluidAudio, Core ML) only runs on macOS", 1)
+    if fluid_cli() and not a.force:
+        print(f"ytread: already built: {fluid_cli()}")
+        return
+    FLUID_SRC.parent.mkdir(parents=True, exist_ok=True)
+    if not FLUID_SRC.exists():
+        subprocess.run(["git", "clone", "-q", "https://github.com/FluidInference/FluidAudio", str(FLUID_SRC)], check=True)
+    subprocess.run(["git", "-C", str(FLUID_SRC), "fetch", "-q"], check=False)
+    subprocess.run(["git", "-C", str(FLUID_SRC), "checkout", "-q", FLUID_REV], check=True)
+    print("ytread: building fluidaudiocli (about 4 minutes)...", file=sys.stderr)
+    subprocess.run(["swift", "build", "-c", "release", "--product", "fluidaudiocli"], cwd=FLUID_SRC, check=True)
+    print(f"ytread: built {fluid_cli()}; models are shared with VoiceInk in ~/Library/Application Support/FluidAudio")
+
+
+def cmd_transcript(a):
+    vid = video_id(a.video)
+    langs = [l.strip() for l in a.lang.split(",") if l.strip()]
+    errors = []
+    tmp = Path(os.environ.get("TMPDIR", "/tmp")) / f"ytread-{os.getpid()}"
+    try:
+        if a.local:
+            raise RuntimeError("skipped (--local)")
+        segs, label = transcript_api(vid, langs)
+        method = "youtube-transcript-api"
+    except Exception as e:
+        errors.append(f"youtube-transcript-api: {type(e).__name__}: {str(e).strip().splitlines()[0] if str(e).strip() else ''}")
+        try:
+            if a.local:
+                raise RuntimeError("skipped (--local)")
+            segs, label = transcript_ytdlp(vid, langs, tmp)
+            method = "yt-dlp"
+        except Exception as e2:
+            errors.append(f"yt-dlp: {e2}")
+            try:
+                print("ytread: captions didn't download (blocked or missing); transcribing the audio locally instead "
+                      "(free, ~1 min)", file=sys.stderr)
+                segs, label = transcript_local(vid, tmp / "local")
+                method = "local transcription"
+            except Exception as e3:
+                errors.append(f"local: {e3}")
+                segs = None
+        shutil.rmtree(tmp, ignore_errors=True)
+        if segs is None:
+            for er in errors:
+                print(f"ytread: {er}", file=sys.stderr)
+            if not a.paid:
+                die("no transcript (captions blocked or missing, and no local transcription). Free options: the "
+                    "watch page's 'Show transcript' in the user's browser, or retry later. --paid has Gemini "
+                    "transcribe it (costs money: ask the user first).", 2)
+            print("ytread: captions blocked; transcribing with Gemini instead (takes ~30 s)", file=sys.stderr)
+            text = gemini_transcribe(vid, langs[0] if langs else "en", a)
+            if a.max_chars and len(text) > a.max_chars:
+                text = text[: a.max_chars] + f"\n… [cut at {a.max_chars} of {len(text)} chars]"
+            print(text)
+            print(f"ytread: transcript {vid} via Gemini ({a.model}), not YouTube captions", file=sys.stderr)
+            return
+    if a.timestamps:
+        # one line per ~30 s block keeps it readable while still citable
+        lines, block_t, buf = [], None, []
+        for t, text in segs:
+            if block_t is None:
+                block_t = t
+            if t - block_t >= 30 and buf:
+                lines.append(f"[{hms(block_t)}] {' '.join(buf)}")
+                block_t, buf = t, []
+            buf.append(text.replace("\n", " "))
+        if buf:
+            lines.append(f"[{hms(block_t)}] {' '.join(buf)}")
+        text = "\n".join(lines)
+    else:
+        text = " ".join(t.replace("\n", " ") for _, t in segs)
+    text = re.sub(r"[ \t]+", " ", text)
+    if a.max_chars and len(text) > a.max_chars:
+        text = text[: a.max_chars] + f"\n… [cut at {a.max_chars} of {len(text)} chars]"
+    print(text)
+    print(f"ytread: transcript {vid} via {method}, language {label}, {len(segs)} segments", file=sys.stderr)
+
+
+# ---------------------------------------------------------------- frames
+
+def cmd_frames(a):
+    vid = video_id(a.video)
+    if not shutil.which("ffmpeg"):
+        die("ffmpeg not found")
+    out = Path(a.out).expanduser()
+    out.mkdir(parents=True, exist_ok=True)
+    made = []
+    for t in a.times:
+        c = to_seconds(t)
+        lo, hi = max(0, c - a.window / 2), c + a.window / 2
+        clip = out / f".{vid}_{c}.mp4"
+        p = ytdlp(["-f", f"bv*[height<={a.height}][ext=mp4]/bv*[height<={a.height}]/b",
+                   "--download-sections", f"*{lo:.1f}-{hi:.1f}", "--force-overwrites",
+                   "-o", str(clip), f"https://www.youtube.com/watch?v={vid}"])
+        if not clip.exists():
+            print(f"ytread: {t}: clip download failed: {(p.stderr.strip().splitlines() or ['?'])[-1]}", file=sys.stderr)
+            continue
+        stem = f"{vid}_{hms(c).replace(':', 'm')}s"
+        pat = out / f"{stem}_%02d.jpg"
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-i", str(clip), "-vf", f"fps=1/{a.every}", "-q:v", "3",
+                        "-y", str(pat)], check=False)
+        frames = sorted(out.glob(f"{stem}_[0-9][0-9].jpg"))
+        if a.sheet and frames:  # one contact sheet instead of the separate stills
+            n = len(frames)
+            cols = min(n, 3)
+            rows = -(-n // cols)
+            sheet = out / f"{stem}_sheet.jpg"
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-i", str(clip), "-vf",
+                            f"fps=1/{a.every},scale=640:-1,tile={cols}x{rows}:padding=4", "-frames:v", "1",
+                            "-q:v", "3", "-y", str(sheet)], check=False)
+            if sheet.exists():
+                for f in frames:
+                    f.unlink()
+                frames = [sheet]
+        clip.unlink(missing_ok=True)
+        made += frames
+        print(f"ytread: {t}: {len(frames)} files", file=sys.stderr)
+    for f in made:
+        print(f)
+    if not made:
+        sys.exit(2)
+
+
+# ---------------------------------------------------------------- ask (Gemini)
+
+def gemini_key() -> str:
+    for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        if os.environ.get(k):
+            return os.environ[k]
+    die("no Gemini key in the environment: run it as `with-secret <purpose> -- ytread ...` "
+        "(`with-secret --list` shows the purposes; ask the user which one if none clearly fits)")
+
+
+def gemini_call(vid: str, prompt: str, model: str, meta: dict | None = None, low: bool = False) -> tuple[str, dict]:
+    part = {"file_data": {"file_uri": f"https://www.youtube.com/watch?v={vid}"}}
+    if meta:
+        part["video_metadata"] = meta
+    body = {"contents": [{"parts": [part, {"text": prompt}]}]}
+    if low:
+        body["generationConfig"] = {"mediaResolution": "MEDIA_RESOLUTION_LOW"}
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json", "x-goog-api-key": gemini_key()})
+    try:
+        with urllib.request.urlopen(req, timeout=900) as r:
+            d = json.load(r)
+    except urllib.error.HTTPError as e:
+        msg = e.read().decode(errors="replace")
+        try:
+            msg = json.loads(msg)["error"]["message"]
+        except Exception:
+            pass
+        hint = ""
+        if "token" in msg.lower() and ("exceed" in msg.lower() or "limit" in msg.lower()):
+            hint = " (video too long: add --low, a lower --fps, or --start/--end)"
+        die(f"Gemini HTTP {e.code}: {msg[:600]}{hint}", 2 if e.code in (400, 403, 404) else 1)
+    cands = d.get("candidates") or []
+    text = "".join(p.get("text", "") for c in cands[:1] for p in (c.get("content") or {}).get("parts", []))
+    if not text:
+        die(f"Gemini returned no text: {json.dumps(d)[:600]}", 2)
+    return text, d.get("usageMetadata") or {}
+
+
+def gemini_transcribe(vid: str, lang: str, a) -> str:
+    prompt = (f"Transcribe the speech in this video. Write it in language code '{lang}' (translate if spoken in "
+              "another language, and say so in a first line). Start a new paragraph about every 30 seconds, prefixed "
+              "with its timestamp as [m:ss]. Plain text only, no commentary, no summary.")
+    text, _ = gemini_call(vid, prompt, a.model, {"fps": 0.1}, low=True)
+    return text
+
+
+def cmd_ask(a):
+    if not a.paid:
+        die("`ask` calls the paid Gemini API. Ask the user first; rerun with --paid only after they agree. "
+            "Free alternative: the 'Ask' button on the YouTube watch page in the user's browser.", 1)
+    vid = video_id(a.video)
+    meta = {}
+    if a.start:
+        meta["start_offset"] = f"{to_seconds(a.start)}s"
+    if a.end:
+        meta["end_offset"] = f"{to_seconds(a.end)}s"
+    if a.fps:
+        meta["fps"] = a.fps
+    prompt = a.question + (
+        "\n\nCite timestamps (mm:ss) for each claim. Separate what is said from what is only shown on screen. "
+        "If the video doesn't address the question, say so plainly rather than guessing.")
+    t0 = time.time()
+    text, u = gemini_call(vid, prompt, a.model, meta, a.low)
+    if a.json:
+        print(json.dumps({"id": vid, "model": a.model, "answer": text, "usage": u}, indent=1, ensure_ascii=False))
+    else:
+        print(text)
+    print(f"ytread: {a.model}, {time.time() - t0:.0f}s, {u.get('promptTokenCount', '?')} input tokens",
+          file=sys.stderr)
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):  # usage mistakes get their own exit code, not 2 ("nothing available")
+        self.print_usage(sys.stderr)
+        print(f"ytread: bad command line: {message}", file=sys.stderr)
+        sys.exit(64)
+
+
+def main():
+    # A bare video id can start with "-" (e.g. -V5SGL4hFaE); turn those into URLs so argparse doesn't read options.
+    dash_id = re.compile(r"-[A-Za-z0-9_][A-Za-z0-9_-]{9}")  # one dash only: never an option
+    if any(dash_id.fullmatch(t) for t in sys.argv[1:]):
+        sys.argv[1:] = [f"https://youtu.be/{t}" if dash_id.fullmatch(t) else t for t in sys.argv[1:] if t != "--"]
+    ap = Parser(prog="ytread", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True, parser_class=Parser)
+
+    s = sub.add_parser("search", help="search YouTube")
+    s.add_argument("query")
+    s.add_argument("-n", type=int, default=15)
+    s.add_argument("--within", choices=["day", "week", "month", "year"], help="only videos uploaded in the last ...")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_search)
+
+    s = sub.add_parser("channel", help="list a channel's uploads, newest first")
+    s.add_argument("channel", help="channel URL or @handle (append /shorts or /streams for those tabs)")
+    s.add_argument("-n", type=int, default=30)
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_channel)
+
+    s = sub.add_parser("info", help="title, date, chapters, description of one or more videos")
+    s.add_argument("videos", nargs="+")
+    s.add_argument("--desc-chars", type=int, default=1500, help="cut descriptions (0 = full)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_info)
+
+    s = sub.add_parser("comments", help="read comments: creator replies and pinned first; search with --grep")
+    s.add_argument("videos", nargs="+")
+    s.add_argument("--max", type=int, default=500, help="comments per video (default 500; big videos are slow)")
+    s.add_argument("--sort", choices=["top", "new"], default="top")
+    s.add_argument("--creator", action="store_true", help="only threads the creator wrote or replied to")
+    s.add_argument("--grep", help="regex (case-insensitive) over each comment and its replies")
+    s.add_argument("--top", type=int, default=15, help="without --grep/--creator: most-liked comments to add")
+    s.add_argument("--chars", type=int, default=400, help="cut viewers' comments to this many characters (the creator's are never cut)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_comments)
+
+    s = sub.add_parser("transcript", help="spoken transcript (captions)")
+    s.add_argument("video")
+    s.add_argument("--lang", default="en", help="preferred languages, comma-separated (others get translated)")
+    s.add_argument("--timestamps", action="store_true", help="prefix ~30 s blocks with [m:ss]")
+    s.add_argument("--max-chars", type=int, default=0)
+    s.add_argument("--local", action="store_true", help="skip captions; transcribe the audio on this Mac")
+    s.add_argument("--paid", action="store_true", help="if everything free fails, have Gemini transcribe (costs "
+                   "money; only after the user agrees)")
+    s.add_argument("--model", default=os.environ.get("YTREAD_MODEL", DEFAULT_MODEL))
+    s.set_defaults(fn=cmd_transcript)
+
+    s = sub.add_parser("setup-local", help="Mac: build the local transcriber once (reuses VoiceInk's models)")
+    s.add_argument("--force", action="store_true")
+    s.set_defaults(fn=cmd_setup_local)
+
+    s = sub.add_parser("frames", help="save still frames around given timestamps")
+    s.add_argument("video")
+    s.add_argument("times", nargs="+", help="timestamps, e.g. 12:30 0:54 377")
+    s.add_argument("-o", "--out", default=".", help="output folder")
+    s.add_argument("--window", type=float, default=6, help="seconds of video around each timestamp (default 6)")
+    s.add_argument("--every", type=float, default=1, help="one frame every N seconds (default 1)")
+    s.add_argument("--height", type=int, default=1080)
+    s.add_argument("--sheet", action="store_true", help="also tile each window into one contact sheet")
+    s.set_defaults(fn=cmd_frames)
+
+    s = sub.add_parser("ask", help="PAID: ask the Gemini API about the video (needs --paid)")
+    s.add_argument("video")
+    s.add_argument("question")
+    s.add_argument("--start", help="clip start, e.g. 6:17 or 377")
+    s.add_argument("--end", help="clip end")
+    s.add_argument("--fps", type=float, help="frames per second sampled (default 1; lower for long videos)")
+    s.add_argument("--low", action="store_true", help="low media resolution: ~3x fewer tokens, less visual detail")
+    s.add_argument("--model", default=os.environ.get("YTREAD_MODEL", DEFAULT_MODEL))
+    s.add_argument("--paid", action="store_true", help="required: confirms the user agreed to the API cost")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_ask)
+
+    a = ap.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

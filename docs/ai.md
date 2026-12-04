@@ -22,6 +22,7 @@ The repo sets up two agents, [Claude Code](https://claude.com/claude-code) and [
 ~/bin/imagegen                 ← bin/executable_imagegen  (batch image generation, OpenAI + Gemini)
 ~/bin/webread                  ← bin/executable_webread   (read pages that block bots; HTTP → Camoufox → Wayback)
 ~/bin/pricehunt               ← bin/executable_pricehunt (store price comparison; code in the price-hunt skill)
+~/bin/ytread                   ← bin/executable_ytread    (YouTube search, transcripts, comments, frames)
 ~/bin/share-chat              ← bin/executable_share-chat (agent session → share page, optional Netlify publish)
 ```
 ~/bin/agent-at                ← bin/executable_agent-at   (continue a chat at a set time, then notify)
@@ -146,6 +147,21 @@ The shared instructions tell both agents that when a page fetch is blocked (403,
 webread <url>                 # Markdown on stdout, status on stderr
 webread <url> --json          # method, status, final_url, structured data, markdown
 webread <url> --no-archive    # live page or nothing
+```
+
+## YouTube research
+
+`~/bin/ytread` (the `youtube-research` skill) is a `uv` script for research that leads to YouTube. `search`, `channel`, `info` and `frames` use `yt-dlp[default,curl-cffi]` with Chrome impersonation (bare `uvx yt-dlp` lacks the JS challenge solver and gets throttled). `search --within week|month|year` uses YouTube's own upload-date filter (yt-dlp ignores sort-by-date). `transcript` tries `youtube-transcript-api`, then yt-dlp subtitles; YouTube blocks caption requests per IP for hours after a burst (seen on the Mac on 2026-11-22 and 2026-11-23). Then, on the Mac, it downloads the audio and transcribes it locally with FluidAudio's Parakeet models, the engine the VoiceInk app uses: `ytread setup-local` builds `fluidaudiocli` at the revision VoiceInk pins into `~/.local/src/FluidAudio`, and the models are shared with VoiceInk in `~/Library/Application Support/FluidAudio`. It covers 25 European languages and Japanese, and runs about 100x faster than real time. The Linux servers have no local transcriber (Core ML only). For questions the transcript can't answer, the skill uses YouTube's own "Ask" button on the watch page in the user's browser, which needs a browser-control tool (Claude Code with the Chrome extension, on the Mac; Codex has no counterpart). `ask` (the Gemini API watching the video) and `transcript --paid` cost money: both refuse to run without `--paid`, read the key only from the environment (`with-secret <purpose> -- ytread ...`), and the skill tells agents to ask the user first. `comments` reads a video's comments through yt-dlp (free; about 30–60 s a video), puts the creator's own replies and pinned comments first, and with `--grep` shows matching threads with any creator answer under them; the skill sends agents there for questions about a creator's gear, settings or music. Usage mistakes exit 64, so they aren't mistaken for "nothing available" (2).
+
+```
+ytread search "query" -n 15 --within month   # id | length | views | channel | title
+ytread channel @handle -n 30                 # a creator's uploads
+ytread info <id>...                          # date, chapters, description, channel link
+ytread comments <id>... --grep 'camera|lens' # matching threads + creator replies
+ytread transcript <id> --timestamps          # captions, else local transcription (free)
+ytread setup-local                           # Mac, once: build the local transcriber
+ytread frames <id> 12:31 -o dir --sheet      # stills, after asking
+ytread ask <id> "question" --paid            # paid, after asking
 ```
 
 The shared instructions also warn agents that drive Chrome through the browser extension not to close their last own tab while they still need a tab the user added to the group: closing it removes the whole group (confirmed in a test on 2026-11-17). Only Claude Code has these tools, so the rule has no Codex counterpart.

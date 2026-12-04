@@ -1,0 +1,4 @@
+interface:
+  display_name: "YouTube Research"
+  short_description: "Search YouTube, read transcripts and comments, and pull still frames"
+  default_prompt: "Use $youtube-research to find and read YouTube videos about this."
