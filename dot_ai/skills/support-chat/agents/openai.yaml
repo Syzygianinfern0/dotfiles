@@ -1,0 +1,4 @@
+interface:
+  display_name: "Support Chat"
+  short_description: "Talk to a company's support agent for the user in a live chat, sounding human"
+  default_prompt: "Use $support-chat to take over this support chat."
