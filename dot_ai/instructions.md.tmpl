@@ -93,3 +93,4 @@ The user works with both Claude Code and Codex. Anything you build for AI agents
 ### Past sessions
 
 - To read another Claude Code or Codex session (e.g. when given a session ID), run `chat2md <session-id>`: it prints just the human messages and final replies as Markdown. With no argument it shows the latest session (either agent) for the current directory. Transcripts are per machine, so it only finds sessions from this host.
+- When a later check-in would help ("check again on Dec 8", "see tomorrow if it posted"), ask the user whether they want it scheduled; don't schedule on your own. If they say yes, run `agent-at "YYYY-MM-DD HH:MM" here "<prompt>"` (add `--chrome` for their logged-in browser, Claude only; Mac only). At that time this chat continues unattended with the prompt and the user gets a notification. Write the prompt so it stands alone: what to check and what to report. Then tell the user the date and the cancel command it printed.

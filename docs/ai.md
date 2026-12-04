@@ -24,6 +24,7 @@ The repo sets up two agents, [Claude Code](https://claude.com/claude-code) and [
 ~/bin/pricehunt               ← bin/executable_pricehunt (store price comparison; code in the price-hunt skill)
 ~/bin/share-chat              ← bin/executable_share-chat (agent session → share page, optional Netlify publish)
 ```
+~/bin/agent-at                ← bin/executable_agent-at   (continue a chat at a set time, then notify)
 
 `~/.claude` and `~/.codex` are created with mode 700.
 
@@ -103,6 +104,18 @@ chat2md -o notes.md <id>   # write to a file
 | Find an ID | `/status`, or `claude --resume` | `codex resume`, or the file name |
 
 Transcripts are per machine, so `chat2md` only finds sessions from the host it runs on. Codex compresses most logs with zstd; reading them needs Python 3.14+ or the `zstd` command.
+## Scheduled agent runs
+
+`agent-at` continues a Claude Code or Codex chat at a set time with a given prompt, then sends a macOS notification with the first line of the reply (or "agent-at FAILED" with the last error line). The reply lands in the chat itself, so it shows up in Harbor after a refresh (⌘R). The agents are told to ask the user before scheduling one.
+
+```sh
+agent-at "2026-12-08 10:00" <session-id> "Check my IKEA Family points ..." [--chrome]
+agent-at "2026-12-08 10:00" here "..."     # here = the chat running the command
+agent-at cancel <job>
+```
+
+Mac only: each job is one launchd entry, `~/Library/LaunchAgents/local.agent-at.<job>.plist`, removed after it runs. A job due while the Mac sleeps runs at wake; one due while it is off runs at next login. The run happens in the session's own folder, skips permission prompts (nobody is there to answer), and the prompt gets a preface saying it is unattended. `--chrome` (Claude only; Codex has no counterpart) needs Chrome open with the extension connected. Output goes to `~/.local/state/agent-at/<job>.log`.
+
 
 ## Image generation
 

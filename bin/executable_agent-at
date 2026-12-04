@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Continue an agent chat at a set time, then send a notification. macOS only.
+
+  agent-at "2026-12-08 10:00" SESSION "check my IKEA points"   [--chrome]
+  agent-at cancel JOB
+
+SESSION is a Claude or Codex session ID ("here" = the chat running this command).
+At the due time the chat continues with PROMPT, unattended, in its own folder; the
+reply lands in the chat itself, and a notification shows its first line (or the
+error). Each job is one launchd entry, removed after it runs. If the Mac is asleep
+at the due time it runs at wake; if it is off, at the next login.
+"""
+import datetime as dt, json, os, plistlib, subprocess, sys, uuid
+from pathlib import Path
+
+HOME = Path.home()
+AGENTS = HOME / "Library/LaunchAgents"
+LOGS = HOME / ".local/state/agent-at"
+PREFACE = ("[Scheduled run by agent-at. Nobody is watching: don't ask questions, and stop before "
+           "anything irreversible that wasn't asked for. Start your reply with a one-line summary; "
+           "it is shown as a notification.]\n\n")
+
+
+def find_session(sid):
+    """(agent, cwd) for a session ID."""
+    for f in (HOME / ".claude/projects").glob(f"*/{sid}.jsonl"):
+        for line in open(f, encoding="utf-8"):
+            cwd = json.loads(line).get("cwd")
+            if cwd:
+                return "claude", cwd
+    for f in (HOME / ".codex/sessions").glob(f"*/*/*/*{sid}*.jsonl"):
+        return "codex", json.loads(open(f, encoding="utf-8").readline())["payload"]["cwd"]
+    sys.exit(f"agent-at: no Claude or Codex session {sid}")
+
+
+def plist(job):
+    return AGENTS / f"local.agent-at.{job}.plist"
+
+
+def remove(job):
+    plist(job).unlink(missing_ok=True)
+    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/local.agent-at.{job}"], capture_output=True)
+
+
+def notify(title, body):
+    q = lambda s: s.replace("\\", "\\\\").replace('"', '\\"')[:200]
+    subprocess.run(["osascript", "-e", f'display notification "{q(body)}" with title "{q(title)}"'])
+
+
+def schedule(when, sid, prompt, chrome):
+    due = dt.datetime.strptime(when, "%Y-%m-%d %H:%M")
+    if due <= dt.datetime.now():
+        sys.exit("agent-at: that time is in the past")
+    if sid == "here":
+        sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CODEX_THREAD_ID")
+    agent, cwd = find_session(sid)
+    if agent == "claude":
+        cmd = ["claude", "-p", PREFACE + prompt, "--resume", sid, "--dangerously-skip-permissions"]
+        cmd += ["--chrome"] if chrome else []
+    else:
+        cmd = ["codex", "exec", "resume", sid, "--dangerously-bypass-approvals-and-sandbox", PREFACE + prompt]
+    job = f"{due:%m%d-%H%M}-{uuid.uuid4().hex[:4]}"
+    LOGS.mkdir(parents=True, exist_ok=True)
+    AGENTS.mkdir(parents=True, exist_ok=True)
+    with open(plist(job), "wb") as f:
+        plistlib.dump({
+            "Label": f"local.agent-at.{job}",
+            "ProgramArguments": [sys.executable, os.path.abspath(__file__), "_fire", job, due.isoformat(), cwd, *cmd],
+            "StartCalendarInterval": {"Month": due.month, "Day": due.day, "Hour": due.hour, "Minute": due.minute},
+            "RunAtLoad": True,  # so a job missed while the Mac was off runs at login
+            "StandardOutPath": str(LOGS / f"{job}.log"),
+            "StandardErrorPath": str(LOGS / f"{job}.log"),
+            "EnvironmentVariables": {"PATH": os.environ["PATH"]},
+        }, f)
+    subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(plist(job))], check=True)
+    print(f"scheduled {job} for {due:%a %b %-d %H:%M}, continuing {agent} chat {sid}"
+          f"{' (Chrome must be open)' if chrome else ''}. Cancel: agent-at cancel {job}")
+
+
+def fire(job, due, cwd, cmd):
+    if dt.datetime.now() < dt.datetime.fromisoformat(due):
+        return  # the RunAtLoad fire when scheduling or logging in early: wait for the real one
+    try:
+        p = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        print(p.stdout, p.stderr, sep="\n", flush=True)
+        lines = [l.strip(" #*") for l in (p.stdout if p.returncode == 0 else p.stderr or p.stdout).splitlines() if l.strip()]
+        if p.returncode == 0:
+            notify("agent-at", lines[0] if lines else "done")
+        else:
+            notify("agent-at FAILED", lines[-1] if lines else f"exit {p.returncode}")
+    except Exception as e:
+        print(repr(e), flush=True)
+        notify("agent-at FAILED", repr(e))
+    remove(job)  # last: booting out our own launchd job ends this process
+
+
+def main():
+    a = sys.argv[1:]
+    if a[:1] == ["_fire"]:
+        fire(a[1], a[2], a[3], a[4:])
+    elif a[:1] == ["cancel"] and len(a) == 2:
+        remove(a[1])
+        print(f"cancelled {a[1]}")
+    elif len(a) in (3, 4) and a[3:] in ([], ["--chrome"]):
+        schedule(a[0], a[1], a[2], chrome=bool(a[3:]))
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()
