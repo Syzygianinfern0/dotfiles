@@ -1,0 +1,6 @@
+interface:
+  display_name: "Design Taste (frontend)"
+  short_description: "Art direction and a browser finish check for websites"
+  default_prompt: "Use $design-taste-frontend to design and build this page."
+policy:
+  allow_implicit_invocation: false

@@ -1,0 +1,8 @@
+# Third-party skill payloads, pinned to a commit and downloaded on each machine
+# instead of being committed here. See dot_ai/skills/README.md.
+[".ai/vendor/taste-skill"]
+    type = "archive"
+    url = "https://github.com/Leonxlnx/taste-skill/archive/952435f63acece7d2fcb4b4d3c1786c1c43603e0.tar.gz"
+    exact = true
+    stripComponents = 1
+    include = ["*/LICENSE", "*/skills", "*/skills/taste-skill", "*/skills/taste-skill/**"]

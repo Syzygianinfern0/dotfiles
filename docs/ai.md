@@ -47,6 +47,8 @@ Skills live in [`dot_ai/skills/`](../dot_ai/skills/) and deploy to `~/.ai/skills
 
 Both agents read `SKILL.md` (its `name` and `description` frontmatter decide when the skill is used). Codex additionally reads an optional `agents/openai.yaml`, which only sets how the skill looks in Codex's skill picker (display name, short description, a starter prompt); Claude ignores it.
 
+Two third-party skills, `humanizer` and `design-taste-frontend` (taste-skill), are pinned copies of upstream and manual-only in both agents: `disable-model-invocation: true` in `SKILL.md` for Claude, `policy.allow_implicit_invocation: false` in `agents/openai.yaml` for Codex. taste-skill's scripts and photos are not in the repo; chezmoi downloads them from the pinned commit into `~/.ai/vendor/taste-skill/` (`.chezmoiexternal.toml`). Details and the update steps are in the skills README.
+
 ## Settings
 
 The two config files are handled differently on purpose:
