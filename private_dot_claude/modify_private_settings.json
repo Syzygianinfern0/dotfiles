@@ -49,6 +49,10 @@
 {
   "cleanupPeriodDays": 365,{{ $env }}
   "model": "opus",
+  "attribution": {
+    "commit": "",
+    "pr": ""
+  },
 {{- if $hooks }}
   "hooks": {
 {{ join ",\n" $hooks }}
