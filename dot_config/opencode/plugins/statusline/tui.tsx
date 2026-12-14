@@ -102,6 +102,16 @@ export default Plugin.define({
         return models.find((m) => m.providerID === ref.providerID && (m.id === ref.id || m.modelID === ref.id))
       }
 
+      // A picked variant shows as is. With none picked, show the effort the model's own config
+      // sends (e.g. body.reasoning_effort in opencode.jsonc) as "xhigh (default)".
+      const thinking = () => {
+        const variant = modelRef()?.variant
+        if (variant) return variant
+        const body = modelInfo()?.body ?? {}
+        const effort = body.reasoning_effort ?? body.reasoningEffort ?? body.reasoning?.effort
+        return typeof effort === "string" ? `${effort} (default)` : "default"
+      }
+
       const directory = () => {
         const dir = location().directory
         if (dir !== watched) {
@@ -144,7 +154,7 @@ export default Plugin.define({
         <box flexDirection="column" flexShrink={0}>
           <box flexDirection="row" flexWrap="wrap">
             <Segment color={COLOR.model} text={`Model: ${modelInfo()?.name ?? modelRef()?.id ?? "default"}`} />
-            <Segment color={COLOR.model} text={`Thinking: ${modelRef()?.variant ?? "default"}`} />
+            <Segment color={COLOR.model} text={`Thinking: ${thinking()}`} />
             <Segment color={COLOR.cwd} text={`cwd: ${directory()}`} />
             {branch() ? <Segment color={COLOR.git} text={`⎇ ${branch()}`} /> : null}
             {git.repo && git.directory === directory() ? (
