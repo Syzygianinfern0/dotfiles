@@ -9,3 +9,7 @@ CLAUDE.md
 .bash_profile
 .bashrc
 {{- end }}
+{{- if ne .chezmoi.os "darwin" }}
+# OpenCode's model provider goes through the Mac's SSH tunnel to swarm5
+.config/opencode/opencode.jsonc
+{{- end }}

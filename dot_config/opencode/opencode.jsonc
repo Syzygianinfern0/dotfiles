@@ -1,0 +1,64 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // Models on swarm5, served by llama-swap (starts each on first use, stops it after an idle hour; a cold
+  // start takes ~2 min for Qwen3.8 and ~5 min for Qwen4). Reached through the SSH tunnel launchd agent
+  // local.swarm5-llm-tunnel (127.0.0.1:18431 -> swarm5 llama-swap). Server side: ~/llm-serve on swarm5.
+  // Benchmarks (2026-12-13): Qwen4 ~245 tok/s and best coding scores; Qwen3.8 ~97 tok/s.
+  "model": "swarm5/qwen4-abliterated",
+  "providers": {
+    "swarm5": {
+      "name": "swarm5 (vLLM)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:18431/v1", "apiKey": "unused" },
+      "models": {
+        // Qwen4 thinking effort: xhigh scored best for ~5% more tokens than high; none (no thinking)
+        // is ~7x faster per task but ~7 points lower on coding. low was not worth it.
+        "qwen4-abliterated": {
+          "modelID": "qwen4-abliterated",
+          "name": "Qwen4 35B-A3B Abliterated",
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"],
+            "reasoning": { "supported": true }
+          },
+          "body": { "reasoning_effort": "xhigh" },
+          "variants": [
+            { "id": "xhigh", "body": { "reasoning_effort": "xhigh" } },
+            { "id": "high", "body": { "reasoning_effort": "high" } },
+            { "id": "no-thinking", "body": { "reasoning_effort": "none", "temperature": 0.7, "top_p": 0.8, "presence_penalty": 1.5 } }
+          ],
+          "limit": { "context": 262144, "output": 32768 }
+        },
+        "qwen4": {
+          "modelID": "qwen4",
+          "name": "Qwen4 35B-A3B (original)",
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"],
+            "reasoning": { "supported": true }
+          },
+          "body": { "reasoning_effort": "xhigh" },
+          "variants": [
+            { "id": "xhigh", "body": { "reasoning_effort": "xhigh" } },
+            { "id": "high", "body": { "reasoning_effort": "high" } },
+            { "id": "no-thinking", "body": { "reasoning_effort": "none", "temperature": 0.7, "top_p": 0.8, "presence_penalty": 1.5 } }
+          ],
+          "limit": { "context": 262144, "output": 32768 }
+        },
+        "qwen3.8-abliterated": {
+          "modelID": "qwen3.8-abliterated",
+          "name": "Qwen3.8 27B Abliterated",
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"],
+            "reasoning": { "supported": true }
+          },
+          "limit": { "context": 262144, "output": 32768 }
+        }
+      }
+    }
+  }
+}
