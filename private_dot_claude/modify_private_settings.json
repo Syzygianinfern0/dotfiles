@@ -27,6 +27,7 @@
 {{- else -}}
 {{-   $env = printf "\n  \"env\": {\n%s\n  }," $ourEnv -}}
 {{- end -}}
+{{- /* autoCompactWindow 1000000 on every model: compact only near the full 1M window. */ -}}
 {{- $events := list "PreToolUse" "UserPromptSubmit" "PostToolUse" "PostToolUseFailure" "SessionStart" "SessionEnd" "Stop" -}}
 {{- $hooks := list -}}
 {{- range $ev := $events -}}
@@ -48,7 +49,7 @@
 {{- end -}}
 {
   "cleanupPeriodDays": 365,{{ $env }}
-  "model": "opus",
+  "model": "opus[1m]",
   "attribution": {
     "commit": "",
     "pr": ""
@@ -69,14 +70,46 @@
   "effortLevel": "high",
   "modelSettings": {
     "claude-opus-5": {
-      "effortLevel": "high"
+      "effortLevel": "high",
+      "autoCompactWindow": 1000000
     },
     "claude-opus-5-5": {
-      "effortLevel": "medium"
+      "effortLevel": "medium",
+      "autoCompactWindow": 1000000
+    },
+    "claude-sonnet-5-5": {
+      "autoCompactWindow": 1000000
+    },
+    "claude-sonnet-5": {
+      "autoCompactWindow": 1000000
+    },
+    "claude-fable-5-2": {
+      "autoCompactWindow": 1000000
+    },
+    "claude-fable-5-1": {
+      "autoCompactWindow": 1000000
+    },
+    "claude-haiku-5-5": {
+      "autoCompactWindow": 1000000
+    },
+    "claude-fable-5": {
+      "autoCompactWindow": 1000000
+    },
+    "claude-opus-4-8": {
+      "autoCompactWindow": 1000000
+    },
+    "claude-opus-4-7": {
+      "autoCompactWindow": 1000000
     }
   },
   "tui": "fullscreen",
   "skipDangerousModePermissionPrompt": true,
   "theme": "dark",
-  "idleCompaction": false
+  "idleCompaction": false,
+  "switchModelsOnFlag": false
+{{- if eq .chezmoi.os "darwin" }},
+  "enabledPlugins": {
+    "swift-lsp@claude-plugins-official": true
+  }
+{{- end }}
 }

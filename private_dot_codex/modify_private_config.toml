@@ -2,8 +2,10 @@
 {{- /* Enforce only these keys; everything Codex writes itself (trust entries, app state) is kept. */ -}}
 {{- $c := dict -}}
 {{- if .chezmoi.stdin }}{{ $c = fromToml .chezmoi.stdin }}{{ end -}}
-{{- $c = setValueAtPath "model" "gpt-6.2-sol" $c -}}
+{{- $c = setValueAtPath "model" "gpt-6.3-astra" $c -}}
 {{- $c = setValueAtPath "model_reasoning_effort" "medium" $c -}}
+{{- /* Largest window Codex allows (default 272K-500K by model); input over 272K bills at a higher rate. */ -}}
+{{- $c = setValueAtPath "model_context_window" 872000 $c -}}
 {{- $c = deleteValueAtPath "features.multi_agent" $c -}}
 {{- $c = setValueAtPath "agents.enabled" true $c -}}
 {{- $c = setValueAtPath "features.memories" true $c -}}
