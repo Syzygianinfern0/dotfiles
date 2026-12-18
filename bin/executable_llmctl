@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# llmctl: manage the on-demand local models served from swarm5 through llama-swap.
+#
+# Normally you don't need this: open OpenCode, pick a swarm5 model and send a message. llama-swap
+# on swarm5 starts the model on the first request (about a minute, longer if no GPU is free) and
+# stops it after an hour with no requests. A launchd agent keeps the SSH tunnel open.
+#
+#   llmctl status          tunnel, running models, GPU use on swarm5
+#   llmctl stop [model]    stop a model now and free its GPU (all models if none given)
+#   llmctl logs [model]    stream llama-swap logs (one model's server output if given)
+#   llmctl tunnel          restart the tunnel (launchd agent local.swarm5-llm-tunnel)
+#   llmctl ui              open llama-swap's web UI
+#
+# Pieces: swarm5 ~/llm-serve/{config.yaml,serve.sh,llama-swap.sh,ensure-llama-swap.sh} (cron keeps
+# llama-swap alive in tmux session "llama-swap"); Mac ~/Library/LaunchAgents/local.swarm5-llm-tunnel.plist
+# forwards localhost:18431 to llama-swap on 127.0.0.1:18440; OpenCode provider "swarm5" uses
+# http://127.0.0.1:18431/v1 (~/.config/opencode/opencode.jsonc).
+set -euo pipefail
+
+HOST="${LLMCTL_HOST:-swarm5}"
+URL="http://127.0.0.1:${LLMCTL_PORT:-18431}"
+LABEL=local.swarm5-llm-tunnel
+
+running() { curl -sf -m 5 "$URL/running"; }
+
+case "${1:-help}" in
+  status)
+    if launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null | grep -q "state = running"; then
+      echo "tunnel:  up (launchd $LABEL)"
+    else
+      echo "tunnel:  launchd agent not running ('llmctl tunnel' to restart)"
+    fi
+    if r=$(running); then
+      echo "llama-swap: reachable"
+      python3 -c 'import json,sys
+r=json.load(sys.stdin)["running"]
+print("models:  " + (", ".join("%s (%s)" % (m["model"], m["state"]) for m in r) if r else "none running (next request starts one)"))' <<<"$r"
+    else
+      echo "llama-swap: not reachable through the tunnel"
+    fi
+    ssh -o LogLevel=ERROR -o ConnectTimeout=10 "$HOST" "gpu_run --status" 2>/dev/null | grep -E "^GPU" || true ;;
+  stop)
+    if [[ -n "${2:-}" ]]; then curl -sf -m 60 -X POST "$URL/api/models/unload/$2" >/dev/null && echo "stopped $2"
+    else curl -sf -m 60 -X POST "$URL/api/models/unload" >/dev/null && echo "stopped all models"; fi ;;
+  logs)
+    if [[ -n "${2:-}" ]]; then exec curl -sN "$URL/logs/stream/$2"; else exec curl -sN "$URL/logs/stream"; fi ;;
+  tunnel)
+    launchctl kickstart -k "gui/$(id -u)/$LABEL" && echo "tunnel restarted" ;;
+  ui) open "$URL/ui/" ;;
+  -h|--help|help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) echo "unknown command: $1 (try: llmctl help)" >&2; exit 2 ;;
+esac
