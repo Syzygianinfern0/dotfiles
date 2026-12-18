@@ -37,6 +37,16 @@ the grabbed GPUs). Without it, a containerised job never "uses" the GPU as far a
 tell, because container processes are not descendants of the command. The command also gets
 GPU_RUN_PID, the pid of this script, which owns the placeholder memory.
 
+Sharing rule (for other users, whatever scheduler they use): your jobs may hold up to
+(all GPUs - --leave-free) cards at once, 6 of 8 by default. Past that, a card may be taken
+only once it has been empty for --borrow-after minutes (default 30), so a scheduler someone
+else has queued always gets a card that frees up first. "Your cards" are the ones your gpu_run
+waiters hold plus any your own processes are on. How long each card has been empty comes from
+~/.cache/gpu_run/<hostname>/cards.json, which waiters update and `gpu_run --sample` (run from
+cron every minute) keeps current while none is running; without recent samples a card's empty
+time counts from when it was first seen empty. --greedy ignores the rule; --max-gpus caps your
+cards outright.
+
 Several copies can wait at once: claims are recorded in a lock-protected file under
 ~/.cache/gpu_run/<hostname>/, so two waiters never take the same GPU. Claims of dead processes
 are dropped automatically.
@@ -60,6 +70,9 @@ from contextlib import contextmanager
 import pynvml as nv
 
 PR_SET_PDEATHSIG = 1
+EMPTY_MIB = 500   # a card counts as empty (for the borrow timer) below this much used memory
+MINE_MIB = 256    # one of your own processes using at least this much makes the card yours
+STATE_GAP = 180   # seconds: older card observations are too stale to vouch for an empty stretch
 
 
 def log(msg):
@@ -99,6 +112,13 @@ def proc_owner(pid):
         return pwd.getpwuid(os.stat(f"/proc/{pid}").st_uid).pw_name
     except (OSError, KeyError):
         return "?"
+
+
+def proc_uid(pid):
+    try:
+        return os.stat(f"/proc/{pid}").st_uid
+    except OSError:
+        return None
 
 
 def pid_alive(pid):
@@ -200,6 +220,7 @@ class Claims:
         os.makedirs(self.dir, mode=0o700, exist_ok=True)
         self.lock_path = os.path.join(self.dir, "lock")
         self.path = os.path.join(self.dir, "claims.json")
+        self.state_path = os.path.join(self.dir, "cards.json")
 
     @contextmanager
     def locked(self):
@@ -224,6 +245,35 @@ class Claims:
         with open(tmp, "w") as f:
             json.dump({str(k): v for k, v in data.items()}, f, indent=1)
         os.replace(tmp, self.path)
+
+    # --- card history: how long each card has been empty (call with the lock held)
+
+    def _state(self):
+        try:
+            with open(self.state_path) as f:
+                return {int(k): v for k, v in json.load(f).items()}
+        except (OSError, ValueError):
+            return {}
+
+    def observe(self, used, now):
+        """Record one look at every card ({idx: used_mib}); keeps empty_since across fresh looks."""
+        old, new = self._state(), {}
+        for i, mib in used.items():
+            prev = old.get(i, {})
+            fresh = now - prev.get("seen", 0) <= STATE_GAP
+            since = None
+            if mib < EMPTY_MIB:
+                since = prev.get("empty_since") if fresh and prev.get("empty_since") else now
+            new[i] = {"seen": now, "empty_since": since}
+        tmp = self.state_path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({str(k): v for k, v in new.items()}, f)
+        os.replace(tmp, self.state_path)
+
+    def empty_since(self, now):
+        """{idx: unix time the card became empty}, for cards seen recently and empty."""
+        return {i: v["empty_since"] for i, v in self._state().items()
+                if v.get("empty_since") and now - v.get("seen", 0) <= STATE_GAP}
 
     def add(self, idxs, cmd):
         data = self.read()
@@ -325,16 +375,85 @@ def is_free(args, used, total):
     return used < args.threshold_mib
 
 
-def print_status(claims):
+def all_used():
+    """{idx: used_mib} for every GPU on the machine."""
+    return {i: mem_info(nv.nvmlDeviceGetHandleByIndex(i))[0] for i in range(nv.nvmlDeviceGetCount())}
+
+
+def my_cards(live_claims):
+    """Cards that count as yours: claimed by your gpu_run waiters, or used by your own processes."""
+    uid = os.getuid()
+    mine = set(live_claims)
+    for i in range(nv.nvmlDeviceGetCount()):
+        for pid, mib in gpu_procs(nv.nvmlDeviceGetHandleByIndex(i)):
+            if mib >= MINE_MIB and proc_uid(pid) == uid:
+                mine.add(i)
+    return mine
+
+
+def sharing(args, total):
+    """(cap, hard_cap): cards you may hold freely, and the most you may hold at all (None = no limit)."""
+    leave = round(total / 4) if args.leave_free is None else args.leave_free
+    cap = total if args.greedy else max(0, total - leave)
+    return cap, args.max_gpus
+
+
+def choose(ready, n, held, cap, hard_cap, borrowable):
+    """Pick n of the ready cards under the sharing rule; returns (picks, borrowed) or (None, None).
+
+    Up to `cap` cards in all may be yours; a card beyond that must be in `borrowable` (empty long
+    enough). Cards already yours (a small process of yours on an empty card) cost nothing.
+    """
+    room = max(0, cap - len(held))
+    picks, borrowed = [i for i in ready if i in held][:n], []
+    for i in ready:
+        if len(picks) == n:
+            break
+        if i in held or i in picks:
+            continue
+        if i not in borrowable and room > 0:
+            picks.append(i)
+            room -= 1
+    for i in ready:
+        if len(picks) == n:
+            break
+        if i in held or i in picks or i not in borrowable:
+            continue
+        picks.append(i)
+        if room > 0:
+            room -= 1
+        else:
+            borrowed.append(i)
+    if len(picks) < n:
+        return None, None
+    if hard_cap is not None and len(held | set(picks)) > hard_cap:
+        return None, None
+    return picks, borrowed
+
+
+def print_status(args, claims):
+    now = time.time()
+    used = all_used()
     with claims.locked():
+        claims.observe(used, now)
         live = claims.read()
+        empty = claims.empty_since(now)
+    total = len(used)
+    cap, hard = sharing(args, total)
+    mine = sorted(my_cards(live))
+    rule = (f"you may hold {cap} of {total} GPUs; more only after a card has been empty "
+            f"{args.borrow_after:g} min" if cap < total else f"no cap ({total} GPUs)")
+    if hard is not None:
+        rule += f"; never more than {hard} (--max-gpus)"
+    print(f"sharing: {rule}. You hold {len(mine)}" + (f" (GPUs {','.join(map(str, mine))})" if mine else ""))
     for i in range(nv.nvmlDeviceGetCount()):
         h = nv.nvmlDeviceGetHandleByIndex(i)
-        used, total = mem_info(h)
+        u, tot = mem_info(h)
         procs = ", ".join(f"{pid}({proc_owner(pid)}:{mib}M)" for pid, mib in gpu_procs(h)) or "-"
         c = live.get(i)
         claim = f"  claimed by pid {c['pid']} since {c['since']}" if c else ""
-        print(f"GPU {i}  {used:>6}/{total} MiB  {procs}{claim}")
+        e = f"  empty {(now - empty[i]) / 60:.0f} min" if i in empty else ""
+        print(f"GPU {i}  {u:>6}/{tot} MiB  {procs}{claim}{e}")
 
 
 def main():
@@ -370,6 +489,19 @@ def main():
                     help="only consider these GPU indices, e.g. 0,3,5")
     ap.add_argument("--exclude", type=lambda s: {int(x) for x in s.split(",")},
                     help="never take these GPU indices")
+    ap.add_argument("--leave-free", type=int, default=None,
+                    help="cards left for other users: you may hold all but this many, more only by borrowing "
+                         "(default a quarter of the GPUs, rounded: 2 of 8)")
+    ap.add_argument("--borrow-after", type=float, default=30,
+                    help="minutes a card must have been empty before you may take it past the cap (default 30)")
+    env_max = os.environ.get("GPU_RUN_MAX_GPUS")
+    ap.add_argument("--max-gpus", type=int, default=int(env_max) if env_max else None,
+                    help="never hold more than this many cards in all, borrowing included "
+                         "(default $GPU_RUN_MAX_GPUS, else no limit)")
+    ap.add_argument("--greedy", action="store_true",
+                    help="ignore the sharing rule: take any free card at once")
+    ap.add_argument("--sample", action="store_true",
+                    help="record which cards are empty (for the borrow timer), then exit; run from cron every minute")
     ap.add_argument("--status", action="store_true", help="print GPU memory, processes and claims, then exit")
     ap.add_argument("cmd", nargs=argparse.REMAINDER, help="command to run on the GPUs (put it after --)")
     args = ap.parse_args()
@@ -377,8 +509,13 @@ def main():
 
     nv.nvmlInit()
     claims = Claims()
+    if args.sample:
+        used = all_used()
+        with claims.locked():
+            claims.observe(used, time.time())
+        return 0
     if args.status:
-        print_status(claims)
+        print_status(args, claims)
         return 0
     if args.num_gpus < 1 or args.num_gpus > len(candidates(args)):
         ap.error(f"--num-gpus {args.num_gpus} but only {len(candidates(args))} candidate GPUs")
@@ -417,40 +554,81 @@ def main():
 
     mode = (f"free >= {args.min_free_mib} MiB" if args.min_free_mib is not None
             else f"used < {args.threshold_mib} MiB")
+    total = nv.nvmlDeviceGetCount()
+    cap, hard_cap = sharing(args, total)
+    share = f"may hold {cap} of {total}, more after {args.borrow_after:g} min empty" if cap < total else "no cap"
+    if hard_cap is not None:
+        share += f", at most {hard_cap}"
     log(f"waiting for {args.num_gpus} GPU(s) with {mode} "
-        f"(gpus={sorted(candidates(args))}, poll={args.poll}s, settle={args.settle}s)")
+        f"(gpus={sorted(candidates(args))}, poll={args.poll}s, settle={args.settle}s; sharing: {share})")
 
     holds = {}          # idx -> CudaHold
     free_since = {}     # idx -> time first seen free (for --settle)
     failed = set()
     t_wait = last_beat = time.time()
+    last_obs, prev_empty, next_cap_check, blocked_msg = 0.0, set(), 0.0, None
     while stop["sig"] is None:
         now = time.time()
         status = {}
-        for i in candidates(args):
+        used_all = {}
+        for i in range(total):
             h = nv.nvmlDeviceGetHandleByIndex(i)
-            used, total = mem_info(h)
+            used, tot = mem_info(h)
+            used_all[i] = used
+            if i not in candidates(args):
+                continue
             status[i] = used
-            if is_free(args, used, total):
+            if is_free(args, used, tot):
                 free_since.setdefault(i, now)
             else:
                 free_since.pop(i, None)
+        # Keep the card history current: every 5 s, and at once when a card stops being empty.
+        empty_now = {i for i, u in used_all.items() if u < EMPTY_MIB}
+        if now - last_obs >= 5 or prev_empty - empty_now:
+            with claims.locked():
+                claims.observe(used_all, now)
+            last_obs = now
+        prev_empty = empty_now
         ready = [i for i in free_since if now - free_since[i] >= args.settle]
-        if len(ready) >= args.num_gpus:
+        if len(ready) >= args.num_gpus and now >= next_cap_check:
             with claims.locked():
                 taken = claims.read()
                 ready = [i for i in ready if i not in taken]
+                picks, borrowed = None, None
                 if len(ready) >= args.num_gpus:
+                    held = my_cards(taken)
+                    empty = claims.empty_since(now)
+                    limit = args.borrow_after * 60
+                    borrowable = {i for i in ready
+                                  if now - min(empty.get(i, now), free_since.get(i, now)) >= limit}
+                    picks, borrowed = choose(ready, args.num_gpus, held, cap, hard_cap, borrowable)
+                    if picks is None:
+                        next_cap_check = now + 1.0
+                        if hard_cap is not None and len(held) + args.num_gpus > hard_cap:
+                            msg = f"you hold {len(held)}, --max-gpus is {hard_cap}"
+                        else:
+                            when = ", ".join(
+                                f"GPU {i} at {time.strftime('%H:%M', time.localtime(min(empty.get(i, now), free_since.get(i, now)) + limit))}"
+                                for i in sorted(ready) if i not in borrowable and i not in held)
+                            msg = (f"free GPU(s) {sorted(ready)}, but you hold {len(held)} of cap {cap}; "
+                                   f"borrowable if still empty: {when}")
+                        if msg != blocked_msg:
+                            log(msg)
+                            blocked_msg = msg
+                if picks is not None:
                     try:
-                        for i in ready[:args.num_gpus]:
+                        for i in picks:
                             holds[i] = CudaHold(cu, bus_id(nv.nvmlDeviceGetHandleByIndex(i)), args.hold_mib)
                         claims.add(list(holds), cmd)
+                        if borrowed:
+                            log(f"BORROWED GPU {borrowed} past the cap of {cap} "
+                                f"(empty at least {args.borrow_after:g} min); you now hold {len(held | set(picks))}")
                         break
                     except RuntimeError as e:
                         for hd in holds.values():
                             hd.release()
                         holds.clear()
-                        key = tuple(ready[:args.num_gpus])
+                        key = tuple(picks)
                         if key not in failed:
                             log(f"GPU(s) {list(key)} looked free but grabbing failed ({e}); will keep retrying")
                             failed.add(key)

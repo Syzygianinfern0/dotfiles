@@ -1,0 +1,15 @@
+{{- if eq .chezmoi.os "linux" -}}
+#!/usr/bin/env bash
+# Linux hosts with NVIDIA GPUs: add a once-a-minute `gpu_run --sample` to the user crontab, so
+# gpu_run knows how long each card has been empty even when no waiter is running (its sharing
+# rule lets you take a card past the cap only after 30 min empty). Idempotent; never fails apply.
+command -v nvidia-smi >/dev/null 2>&1 || exit 0
+command -v crontab >/dev/null 2>&1 || exit 0
+MARK="# gpu_run sampler (chezmoi)"
+LINE='* * * * * PATH="$HOME/.local/bin:$HOME/bin:/usr/local/bin:/usr/bin:/bin" gpu_run --sample >/dev/null 2>&1 '"$MARK"
+current="$(crontab -l 2>/dev/null || true)"
+printf '%s\n' "$current" | grep -qF "$MARK" && exit 0
+{ [ -n "$current" ] && printf '%s\n' "$current"; printf '%s\n' "$LINE"; } | crontab - \
+  && echo "    added gpu_run sampler to crontab" || echo "    [warn] could not add gpu_run sampler to crontab" >&2
+exit 0
+{{ end -}}
