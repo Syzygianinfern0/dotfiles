@@ -242,7 +242,12 @@ def parse_claude(path):
                 continue
             if text.lstrip().startswith("[Request interrupted"):
                 continue
+            cmd = re.search(r"<command-name>(.*?)</command-name>", text, re.S)
+            args = re.search(r"<command-args>(.*?)</command-args>", text, re.S)
             text = clean_user_text(text)
+            if not text and cmd:
+                # a slash command (e.g. a skill) starts its own turn; show it as typed
+                text = f"{cmd.group(1).strip()} {args.group(1).strip() if args else ''}".strip()
             if not text:
                 continue
             cur = {"user": text, "time": rec.get("timestamp"), "items": []}
