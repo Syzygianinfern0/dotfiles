@@ -24,8 +24,8 @@ The repo sets up two agents, [Claude Code](https://claude.com/claude-code) and [
 ~/bin/pricehunt               ← bin/executable_pricehunt (store price comparison; code in the price-hunt skill)
 ~/bin/ytread                   ← bin/executable_ytread    (YouTube search, transcripts, comments, frames)
 ~/bin/share-chat              ← bin/executable_share-chat (agent session → share page, optional Netlify publish)
-```
 ~/bin/agent-at                ← bin/executable_agent-at   (continue a chat at a set time, then notify)
+```
 
 `~/.claude` and `~/.codex` are created with mode 700.
 
@@ -62,8 +62,6 @@ The two config files are handled differently on purpose:
 Enforced for **Claude**: model (`opus[1m]`, the 1M context window), effort (per model), `autoCompactWindow: 1000000` on every model (compact only near the full window), theme, `cleanupPeriodDays: 365` (keep transcripts a year), `idleCompaction: false`, `switchModelsOnFlag: false` (stay on the chosen model when a request is flagged), the Swift LSP plugin (Mac only), skip the bypass-mode confirmation, and the status line below. Its `env` block sets `CLAUDE_CODE_MAX_WEB_SEARCHES_PER_SESSION` to 2000 (Claude Code's default is 200 WebSearch calls per session, shared with subagents). Codex has no counterpart: it has no per-session web search cap to raise.
 
 Claude's `attribution` is set to empty strings for both commits and PRs, which turns off the `Co-Authored-By: Claude` trailer and the "🤖 Generated with Claude Code" footer it adds by default. Codex has no counterpart: it adds no attribution of its own. The no-attribution rule in `~/.ai/instructions.md` covers both agents.
-
-One exception, on the machine named `mac` only: if OpenAIDR has added its hooks to the file (commands containing `openaidr-hook-v1`), those hook entries and the `env` block it adds (telemetry to a local collector) are copied over as they are (with the enforced env vars above merged in first), so `chezmoi apply` doesn't remove them. Nothing of them is stored in the repo. Codex has no counterpart in the repo: OpenAIDR puts its Codex hooks in `~/.codex/hooks.json`, which isn't managed, and `config.toml` keeps whatever Codex writes anyway.
 
 Enforced for **Codex**: model and reasoning effort, `model_context_window = 872000` (the largest Codex allows; the default is 272K or 500K by model, and input over 272K bills at a higher rate), subagents (`agents.enabled = true`) and memories features, the built-in status line items, and the OpenAI developer-docs MCP server. The deprecated `features.multi_agent` key is removed on apply; subagent implementation selection uses the client's defaults. Claude Code enables subagents without an equivalent configuration switch.
 
@@ -109,6 +107,7 @@ chat2md -o notes.md <id>   # write to a file
 | Find an ID | `/status`, or `claude --resume` | `codex resume`, or the file name |
 
 Transcripts are per machine, so `chat2md` only finds sessions from the host it runs on. Codex compresses most logs with zstd; reading them needs Python 3.14+ or the `zstd` command.
+
 ## Scheduled agent runs
 
 `agent-at` continues a Claude Code or Codex chat at a set time with a given prompt, then sends a macOS notification with the first line of the reply (or "agent-at FAILED" with the last error line). The reply lands in the chat itself, so it shows up in Harbor after a refresh (⌘R). The agents are told to ask the user before scheduling one.
@@ -120,7 +119,6 @@ agent-at cancel <job>
 ```
 
 Mac only: each job is one launchd entry, `~/Library/LaunchAgents/local.agent-at.<job>.plist`, removed after it runs. A job due while the Mac sleeps runs at wake; one due while it is off runs at next login. The run happens in the session's own folder, skips permission prompts (nobody is there to answer), and the prompt gets a preface saying it is unattended. `--chrome` (Claude only; Codex has no counterpart) needs Chrome open with the extension connected. Output goes to `~/.local/state/agent-at/<job>.log`.
-
 
 ## Image generation
 
