@@ -25,9 +25,17 @@ Hand-off: the placeholder on each GPU is kept until the command's own processes 
 reaches that much keeps the placeholder until --handoff-timeout (0 = until it exits).
 
 With --reserve-mib, the card is instead filled with 1 GiB placeholder chunks down to --headroom-mib
-free, and chunks are freed as the command allocates, until the command alone uses --reserve-mib.
+free, and chunks are freed as the command allocates and taken back after it frees memory, until the
+command alone uses --reserve-mib.
 Use it for jobs that need most of a card: other users' schedulers that place jobs by free memory
-otherwise move in while the model is still loading.
+otherwise move in while the model is still loading. A --reserve-mib larger than the card keeps the
+reservation for the whole run, so no one can share the GPU at all.
+
+With --docker, GPU processes inside Docker containers the command starts also count as the
+command's own (a container counts if it was created after the command started and asks for one of
+the grabbed GPUs). Without it, a containerised job never "uses" the GPU as far as this script can
+tell, because container processes are not descendants of the command. The command also gets
+GPU_RUN_PID, the pid of this script, which owns the placeholder memory.
 
 Several copies can wait at once: claims are recorded in a lock-protected file under
 ~/.cache/gpu_run/<hostname>/, so two waiters never take the same GPU. Claims of dead processes
@@ -42,6 +50,7 @@ import fcntl
 import json
 import os
 import pwd
+import re
 import signal
 import subprocess
 import sys
@@ -120,6 +129,60 @@ def process_tree(root_pid):
         tree.add(pid)
         stack.extend(children.get(pid, []))
     return tree
+
+
+_DOCKER_CACHE = {}  # container id -> (created_unix, gpu request: set of indices, or "any")
+
+
+def docker_container_of(pid):
+    """The Docker container id a host pid runs in, or None."""
+    try:
+        with open(f"/proc/{pid}/cgroup") as f:
+            text = f.read()
+    except OSError:
+        return None
+    m = re.search(r"(?:docker-|/docker/)([0-9a-f]{64})", text)
+    return m.group(1) if m else None
+
+
+def docker_info(cid):
+    """(created_unix, requested GPUs) of a container, cached; None if it can't be inspected."""
+    if cid in _DOCKER_CACHE:
+        return _DOCKER_CACHE[cid]
+    info = None
+    try:
+        out = subprocess.run(["docker", "inspect", "--format",
+                              "{{.Created}}\t{{json .HostConfig.DeviceRequests}}", cid],
+                             capture_output=True, text=True, timeout=10)
+        if out.returncode == 0:
+            created, reqs = out.stdout.strip().split("\t", 1)
+            # e.g. 2026-12-09T15:04:05.123456789Z -> seconds since the epoch
+            stamp = re.sub(r"(\.\d{6})\d*", r"\1", created).replace("Z", "+00:00")
+            from datetime import datetime
+            t = datetime.fromisoformat(stamp).timestamp()
+            gpus = set()
+            for r in json.loads(reqs) or []:
+                if r.get("DeviceIDs"):
+                    gpus |= {int(x) for x in r["DeviceIDs"] if str(x).isdigit()}
+                elif r.get("Count"):
+                    gpus = "any"
+                    break
+            info = (t, gpus)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        info = None
+    _DOCKER_CACHE[cid] = info
+    return info
+
+
+def docker_owned(pid, gpu_index, start):
+    """True if pid runs in a container created after `start` that asks for GPU gpu_index."""
+    cid = docker_container_of(pid)
+    if not cid:
+        return False
+    info = docker_info(cid)
+    if not info or info[0] < start - 1:
+        return False
+    return info[1] == "any" or gpu_index in info[1]
 
 
 # ---------------------------------------------------------------- claims between our own waiters
@@ -288,9 +351,14 @@ def main():
     ap.add_argument("--reserve-mib", type=int, default=None,
                     help="keep the GPU's free memory at --headroom-mib with placeholder chunks until the command "
                          "itself uses this much, so schedulers that place jobs by free memory can't move in while "
-                         "it loads (e.g. 75000 for a job that needs most of an 80 GB card). Default: off")
+                         "it loads (e.g. 75000 for a job that needs most of an 80 GB card). Memory the command frees is taken "
+                         "back after 10 s, so the card stays reserved; more than the card holds (e.g. 200000) keeps "
+                         "the reservation for the whole run. Default: off")
     ap.add_argument("--headroom-mib", type=int, default=8192,
                     help="with --reserve-mib: free memory left for the command to allocate into (default 8192)")
+    ap.add_argument("--docker", action="store_true",
+                    help="also count GPU processes in Docker containers the command starts (created after it "
+                         "started, asking for a grabbed GPU) as the command's own")
     ap.add_argument("--handoff-timeout", type=float, default=0,
                     help="release the placeholder after this many seconds regardless (default 0 = never)")
     ap.add_argument("--settle", type=float, default=0,
@@ -324,14 +392,21 @@ def main():
         log(f"cuInit failed with CUDA error {rc}")
         return 1
 
-    stop = {"sig": None, "count": 0, "child": None}
+    stop = {"sig": None, "count": 0, "child": None, "last": None}
 
     def on_signal(signum, _frame):
+        # One kill of our process group (as llama-swap does) usually arrives twice: once directly and
+        # once forwarded by `uv run`, which runs this script. Treat signals under 1 s apart as one, so
+        # the duplicate doesn't escalate to SIGKILL and skip the command's own cleanup (e.g. docker stop).
+        now = time.monotonic()
+        if stop["last"] is not None and now - stop["last"] < 1.0:
+            return
+        stop["last"] = now
         stop["sig"] = signum
         stop["count"] += 1
         child = stop["child"]
         if child is not None and child.poll() is None:
-            # Second signal escalates to SIGKILL for the whole command.
+            # A second signal (1 s or more after the first) escalates to SIGKILL for the whole command.
             sig = signal.SIGKILL if stop["count"] > 1 else signum
             try:
                 os.killpg(child.pid, sig)
@@ -409,7 +484,8 @@ def run_on(args, cmd, idxs, holds, stop, t_wait):
         log(f"released GPU {idxs}")
         return 0
 
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(map(str, idxs)), CUDA_DEVICE_ORDER="PCI_BUS_ID")
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(map(str, idxs)), CUDA_DEVICE_ORDER="PCI_BUS_ID",
+               GPU_RUN_PID=str(os.getpid()))
     if len(idxs) > 1:
         env.setdefault("NCCL_P2P_DISABLE", "1")
 
@@ -441,8 +517,11 @@ def run_on(args, cmd, idxs, holds, stop, t_wait):
     return rc
 
 
-def child_mib(handle, tree):
-    return sum(mib for pid, mib in gpu_procs(handle) if pid in tree)
+def child_mib(handle, tree, args=None, gpu_index=None, start=0.0):
+    """MiB the command uses on this GPU: its process tree, plus (with --docker) its containers."""
+    docker = bool(args and args.docker)
+    return sum(mib for pid, mib in gpu_procs(handle)
+               if pid in tree or (docker and pid != os.getpid() and docker_owned(pid, gpu_index, start)))
 
 
 def handoff_loop(args, child, holds, handles, stop, start):
@@ -452,7 +531,7 @@ def handoff_loop(args, child, holds, handles, stop, start):
         for i, hd in holds.items():
             if not hd.held:
                 continue
-            mine = child_mib(handles[i], tree)
+            mine = child_mib(handles[i], tree, args, i, start)
             if mine >= args.handoff_mib:
                 hd.release()
                 log(f"command uses {mine} MiB on GPU {i}; released placeholder")
@@ -462,20 +541,24 @@ def handoff_loop(args, child, holds, handles, stop, start):
         time.sleep(0.5)
 
 
-def reserve_loop(args, child, holds, handles, stop, start, chunk_mib=1024, fast=0.05, slow=0.5):
-    """Fill each GPU down to --headroom-mib free, then shrink the placeholder only as the command grows.
+def reserve_loop(args, child, holds, handles, stop, start, chunk_mib=1024, fast=0.05, slow=0.5, regrow_after=10.0):
+    """Fill each GPU down to --headroom-mib free, then keep it there for as long as the command runs.
 
-    The placeholder tracks (initial placeholder - command's own usage), so memory goes back only to
-    the command: another process can take at most the headroom, never the reservation itself.
+    The placeholder tracks (initial placeholder - command's own usage) in both directions: it shrinks
+    as the command allocates and grows back once the command has freed memory and stayed below its
+    peak for `regrow_after` seconds (so a job that frees and re-allocates between steps gets its memory
+    back first). Memory goes back only to the command: another process can take at most the headroom,
+    never the reservation itself. The reservation ends when the command alone uses --reserve-mib
+    (pass more than the card holds to keep it for the whole run), at --handoff-timeout, or on exit.
     """
-    base = {}
+    base, low_since = {}, {}
     for i, hd in holds.items():
         used, total = mem_info(handles[i])
         hd.grow(max(0, total - used - args.headroom_mib), chunk_mib)
         base[i] = hd.held_mib
         log(f"reserving GPU {i}: placeholder now {hd.held_mib} MiB, "
             f"{total - mem_info(handles[i])[0]} MiB free for the command")
-    tree, last_tree = process_tree(child.pid), time.time()
+    tree, last_tree, last_log = process_tree(child.pid), time.time(), {}
     while any(h.held for h in holds.values()) and child.poll() is None and stop["sig"] is None:
         now = time.time()
         if now - last_tree >= slow:  # new descendants show up within `slow` seconds
@@ -484,16 +567,28 @@ def reserve_loop(args, child, holds, handles, stop, start, chunk_mib=1024, fast=
         for i, hd in holds.items():
             if not hd.held:
                 continue
-            mine = child_mib(handles[i], tree)
-            if mine >= args.reserve_mib or timed_out or (not hd.chunks and mine >= base[i]):
+            mine = child_mib(handles[i], tree, args, i, start)
+            if mine >= args.reserve_mib or timed_out:
                 hd.release()
-                why = ("reached --reserve-mib" if mine >= args.reserve_mib else
-                       "handoff timeout" if timed_out else "placeholder used up")
+                why = "reached --reserve-mib" if mine >= args.reserve_mib else "handoff timeout"
                 log(f"command uses {mine} MiB on GPU {i} ({why}); released reservation")
                 continue
-            excess = hd.held_mib - max(0, base[i] - mine)
+            target = max(0, base[i] - mine)
+            excess = hd.held_mib - target
             if excess > 0:
                 hd.shrink(excess)
+                low_since.pop(i, None)
+            elif -excess >= chunk_mib:
+                # the command freed memory: wait a little, then take it back so no one else can
+                low_since.setdefault(i, now)
+                if now - low_since[i] >= regrow_after:
+                    got = hd.grow(-excess, chunk_mib)
+                    low_since.pop(i, None)
+                    if got and now - last_log.get(i, 0) > 300:
+                        log(f"GPU {i}: command uses {mine} MiB; placeholder grown back to {hd.held_mib} MiB")
+                        last_log[i] = now
+            else:
+                low_since.pop(i, None)
         time.sleep(fast)
 
 
