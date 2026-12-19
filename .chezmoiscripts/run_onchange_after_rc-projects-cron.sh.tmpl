@@ -1,0 +1,23 @@
+{{- if eq .chezmoi.os "linux" -}}
+#!/usr/bin/env bash
+# Claude Code Remote Control for active projects (~/bin/rc-projects): on machines whose local
+# chezmoi data has rc_projects = true, run it at reboot and hourly from the user crontab; on all
+# others, make sure those lines are gone. Idempotent; never fails apply.
+# rc_projects = {{ dig "rc_projects" false . }}
+command -v crontab >/dev/null 2>&1 || exit 0
+MARK="# rc-projects (chezmoi)"
+ENV='PATH="$HOME/.local/bin:$HOME/bin:/usr/local/bin:/usr/bin:/bin"'
+current="$(crontab -l 2>/dev/null | grep -vF "$MARK" || true)"
+{{- if dig "rc_projects" false . }}
+new="$( [ -n "$current" ] && printf '%s\n' "$current"
+  printf '%s\n' "@reboot $ENV rc-projects >> \$HOME/.local/state/rc-projects.log 2>&1 $MARK"
+  printf '%s\n' "17 * * * * $ENV rc-projects >> \$HOME/.local/state/rc-projects.log 2>&1 $MARK" )"
+mkdir -p "$HOME/.local/state"
+{{- else }}
+crontab -l 2>/dev/null | grep -qF "$MARK" || exit 0
+new="$current"
+{{- end }}
+printf '%s\n' "$new" | crontab - \
+  && echo "    updated rc-projects lines in crontab" || echo "    [warn] could not update rc-projects lines in crontab" >&2
+exit 0
+{{ end -}}

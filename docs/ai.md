@@ -25,6 +25,7 @@ The repo sets up two agents, [Claude Code](https://claude.com/claude-code) and [
 ~/bin/ytread                   ← bin/executable_ytread    (YouTube search, transcripts, comments, frames)
 ~/bin/share-chat              ← bin/executable_share-chat (agent session → share page, optional Netlify publish)
 ~/bin/agent-at                ← bin/executable_agent-at   (continue a chat at a set time, then notify)
+~/bin/rc-projects             ← bin/executable_rc-projects (Claude Code Remote Control in active projects)
 ```
 
 `~/.claude` and `~/.codex` are created with mode 700.
@@ -135,7 +136,7 @@ imagegen -p "..." --id name         # one-off prompt
 
 Skills, scripts, instructions and settings should work the same in both agents. Write them agent-neutrally: "the agent" rather than a product name, no tool names that only one agent has, shared files in `~/.ai/` or `~/bin`, and both `~/.claude` and `~/.codex` handled when reading agent data. A setting for one agent gets its counterpart in the other, or a note here on why there isn't one. Both agents are told this in the shared instructions.
 
-Current exceptions, because only one agent has the feature: the `draft-goal-condition` skill (Codex `/goal`), the `cursor-canvas` skill (Codex + Cursor), and the status line (ccstatusline for Claude, built-in for Codex).
+Current exceptions, because only one agent has the feature: the `draft-goal-condition` skill (Codex `/goal`), the `cursor-canvas` skill (Codex + Cursor), the status line (ccstatusline for Claude, built-in for Codex), and `rc-projects` (Claude Code Remote Control; Codex has no counterpart, though its sessions count toward the ranking).
 
 ## Rolling out a change
 

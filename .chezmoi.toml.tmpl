@@ -6,3 +6,6 @@ encryption = "age"
 
 [data]
     machine = {{ $machine | quote }}
+    # Run Claude Code Remote Control for active projects here (~/bin/rc-projects). Set by hand in
+    # ~/.config/chezmoi/chezmoi.toml; kept across `chezmoi init`.
+    rc_projects = {{ dig "rc_projects" false . }}

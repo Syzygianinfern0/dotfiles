@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Keep a Claude Code Remote Control server running in each project I'm actively working in.
+
+Active = directories where I started at least --min-sessions Claude Code or Codex sessions
+in the last --days days (top --max of them), plus the pinned ones, which always run. Pinned
+projects are listed one path per line in ~/.config/rc-projects/pinned (local, not in the repo).
+Each server runs in its own window of the tmux session "rc", in bypass-permissions mode;
+re-running only adds what's missing or has died, so it is safe to call from @reboot and an
+hourly cron (chezmoi adds both on machines with rc_projects = true in their chezmoi data).
+Claude Code only: Codex has no Remote Control. Both agents' sessions count toward the ranking.
+
+  rc-projects            start servers for pinned + active projects
+  rc-projects --list     show the ranking and what would run, start nothing
+  rc-projects --prune    also stop servers for projects that are no longer active
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+HOME = Path.home()
+PINNED_FILE = HOME / ".config/rc-projects/pinned"
+TMUX_SESSION = "rc"
+CLAUDE = shutil.which("claude") or str(HOME / ".local/bin/claude")
+
+
+def pinned():
+    if not PINNED_FILE.exists():
+        return []
+    out = []
+    for line in PINNED_FILE.read_text().splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line:
+            p = Path(os.path.expanduser(line))
+            if p.is_dir():
+                out.append(p)
+    return out
+
+
+def cwd_of(jsonl: Path, codex: bool):
+    """First cwd recorded in a session file, or None (Codex: user threads only)."""
+    try:
+        with jsonl.open() as f:
+            for i, line in enumerate(f):
+                if i > 40:
+                    return None
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if codex:
+                    if rec.get("type") == "session_meta":
+                        p = rec.get("payload", {})
+                        return p.get("cwd") if p.get("thread_source", "user") == "user" else None
+                elif isinstance(rec, dict) and rec.get("cwd"):
+                    return rec["cwd"]
+    except OSError:
+        pass
+    return None
+
+
+def normalize(cwd: str):
+    """Map a session cwd to a project dir; drop ones that aren't real projects."""
+    p = re.sub(r"/\.claude/worktrees/[^/]+.*$|/worktrees/[^/]+.*$", "", cwd)
+    path = Path(p)
+    if not str(path).startswith(str(HOME) + "/") or not path.is_dir():
+        return None  # /tmp scratch dirs, $HOME itself, deleted dirs
+    if any(part.startswith(".") for part in path.relative_to(HOME).parts):
+        return None  # ~/.local/share/chezmoi etc.
+    return path
+
+
+def rank(days: int) -> Counter:
+    cutoff = time.time() - days * 86400
+    counts = Counter()
+    sources = [(f, False) for f in (HOME / ".claude/projects").glob("*/*.jsonl")]
+    sources += [(f, True) for f in (HOME / ".codex/sessions").rglob("*.jsonl")]
+    for f, codex in sources:
+        try:
+            if f.stat().st_mtime < cutoff:
+                continue
+        except OSError:
+            continue
+        cwd = cwd_of(f, codex)
+        proj = normalize(cwd) if cwd else None
+        if proj:
+            counts[proj] += 1
+    return counts
+
+
+def tmux(*args, check=False):
+    return subprocess.run(["tmux", *args], capture_output=True, text=True, check=check)
+
+
+def running() -> dict:
+    """{project dir: window id} for live rc windows."""
+    r = tmux("list-windows", "-t", TMUX_SESSION, "-F", "#{window_id}\t#{@rcdir}\t#{pane_dead}")
+    out = {}
+    for line in r.stdout.splitlines() if r.returncode == 0 else []:
+        wid, d, dead = line.split("\t")
+        if d and dead != "1":
+            out[Path(d)] = wid
+        elif d:
+            tmux("kill-window", "-t", wid)
+    return out
+
+
+def start(proj: Path):
+    name = proj.name.replace(".", "_")
+    cmd = f"cd {sh(proj)} && exec {CLAUDE} remote-control --spawn same-dir --permission-mode bypassPermissions --name {sh(proj.name)}"
+    if tmux("has-session", "-t", TMUX_SESSION).returncode != 0:
+        r = tmux("new-session", "-d", "-s", TMUX_SESSION, "-n", name, "-P", "-F", "#{window_id}", cmd, check=True)
+    else:
+        r = tmux("new-window", "-d", "-t", TMUX_SESSION, "-n", name, "-P", "-F", "#{window_id}", cmd, check=True)
+    wid = r.stdout.strip()
+    tmux("set-option", "-w", "-t", wid, "@rcdir", str(proj))
+    tmux("set-option", "-w", "-t", wid, "remain-on-exit", "on")  # keep crash output visible; next run restarts it
+
+
+def sh(p) -> str:
+    return "'" + str(p).replace("'", "'\\''") + "'"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--days", type=int, default=14)
+    ap.add_argument("--min-sessions", type=int, default=3)
+    ap.add_argument("--max", type=int, default=5, help="max auto-detected projects (pinned don't count)")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--prune", action="store_true")
+    a = ap.parse_args()
+
+    pinned_dirs = pinned()
+    counts = rank(a.days)
+    auto = [p for p, n in counts.most_common() if n >= a.min_sessions and p not in pinned_dirs][: a.max]
+    want = pinned_dirs + auto
+
+    if a.list:
+        print(f"Sessions per project, last {a.days} days:")
+        for p, n in counts.most_common(15):
+            mark = "pinned" if p in pinned_dirs else ("run" if p in auto else "")
+            print(f"  {n:4d}  {str(p).replace(str(HOME), '~'):60s} {mark}")
+        for p in pinned_dirs:
+            if p not in counts:
+                print(f"     0  {str(p).replace(str(HOME), '~'):60s} pinned")
+        return
+
+    live = running()
+    for p in want:
+        if p not in live:
+            print(f"starting remote-control in {p}")
+            start(p)
+    if a.prune:
+        for p, wid in live.items():
+            if p not in want:
+                print(f"stopping remote-control in {p}")
+                tmux("kill-window", "-t", wid)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
