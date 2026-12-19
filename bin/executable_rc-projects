@@ -11,7 +11,10 @@ Claude Code only: Codex has no Remote Control. Both agents' sessions count towar
 
   rc-projects            start servers for pinned + active projects
   rc-projects --list     show the ranking and what would run, start nothing
-  rc-projects --prune    also stop servers for projects that are no longer active
+  rc-projects --prune    also stop servers for projects that dropped out of the top list
+
+A running server is stopped automatically once its project has had no session in --idle-days
+(30) days; pinned projects never stop.
 """
 import argparse
 import json
@@ -76,22 +79,28 @@ def normalize(cwd: str):
     return path
 
 
-def rank(days: int) -> Counter:
-    cutoff = time.time() - days * 86400
-    counts = Counter()
+def rank(days: int, idle_days: int):
+    """(sessions per project in the last `days`, projects with any session in the last `idle_days`)."""
+    now = time.time()
+    cutoff, idle_cutoff = now - days * 86400, now - idle_days * 86400
+    counts, recent = Counter(), set()
     sources = [(f, False) for f in (HOME / ".claude/projects").glob("*/*.jsonl")]
     sources += [(f, True) for f in (HOME / ".codex/sessions").rglob("*.jsonl")]
     for f, codex in sources:
         try:
-            if f.stat().st_mtime < cutoff:
-                continue
+            mtime = f.stat().st_mtime  # last activity in that session
         except OSError:
+            continue
+        if mtime < min(cutoff, idle_cutoff):
             continue
         cwd = cwd_of(f, codex)
         proj = normalize(cwd) if cwd else None
         if proj:
-            counts[proj] += 1
-    return counts
+            if mtime >= idle_cutoff:
+                recent.add(proj)
+            if mtime >= cutoff:
+                counts[proj] += 1
+    return counts, recent
 
 
 def tmux(*args, check=False):
@@ -123,6 +132,13 @@ def start(proj: Path):
     tmux("set-option", "-w", "-t", wid, "remain-on-exit", "on")  # keep crash output visible; next run restarts it
 
 
+def stop(proj: Path, wid: str, why: str):
+    print(f"stopping remote-control in {proj} ({why})")
+    tmux("send-keys", "-t", wid, "C-c")  # let it shut down cleanly so it releases the folder
+    time.sleep(3)
+    tmux("kill-window", "-t", wid)
+
+
 def sh(p) -> str:
     return "'" + str(p).replace("'", "'\\''") + "'"
 
@@ -132,12 +148,14 @@ def main():
     ap.add_argument("--days", type=int, default=14)
     ap.add_argument("--min-sessions", type=int, default=3)
     ap.add_argument("--max", type=int, default=5, help="max auto-detected projects (pinned don't count)")
+    ap.add_argument("--idle-days", type=int, default=30,
+                    help="stop a running server once its project has had no session this long (pinned never stop)")
     ap.add_argument("--list", action="store_true")
-    ap.add_argument("--prune", action="store_true")
+    ap.add_argument("--prune", action="store_true", help="also stop servers for projects that aren't in the top list")
     a = ap.parse_args()
 
     pinned_dirs = pinned()
-    counts = rank(a.days)
+    counts, recent = rank(a.days, a.idle_days)
     auto = [p for p, n in counts.most_common() if n >= a.min_sessions and p not in pinned_dirs][: a.max]
     want = pinned_dirs + auto
 
@@ -156,11 +174,13 @@ def main():
         if p not in live:
             print(f"starting remote-control in {p}")
             start(p)
-    if a.prune:
-        for p, wid in live.items():
-            if p not in want:
-                print(f"stopping remote-control in {p}")
-                tmux("kill-window", "-t", wid)
+    for p, wid in live.items():
+        if p in pinned_dirs or p in want:
+            continue
+        if p not in recent:
+            stop(p, wid, f"no session in {a.idle_days} days")
+        elif a.prune:
+            stop(p, wid, "not in the top list")
 
 
 if __name__ == "__main__":
