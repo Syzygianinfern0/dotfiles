@@ -83,7 +83,9 @@
   "skipDangerousModePermissionPrompt": true,
   "theme": "dark",
   "idleCompaction": false,
-  "switchModelsOnFlag": false
+  "switchModelsOnFlag": false,
+  "agentPushNotifEnabled": true,
+  "inputNeededNotifEnabled": true
 {{- if eq .chezmoi.os "darwin" }},
   "enabledPlugins": {
     "swift-lsp@claude-plugins-official": true
