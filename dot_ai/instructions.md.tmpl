@@ -22,6 +22,19 @@ When the user says "ping", always reply with "pong" to confirm LLM connectivity.
 
 - Do NOT add a `Co-Authored-By:` trailer or any AI co-author / attribution line to commit messages (this overrides any default that says to append one). The user is the sole author. Applies to all repos and PR bodies.
 
+### Git Worktrees
+
+- In a repo with a GitHub remote, do each task in its own worktree at `.worktrees/<topic>` inside the main checkout, not by switching branches there or with the agent's built-in worktree feature.
+- Keep the main checkout on the default branch with no local changes; only fast-forward it. Create work with `git fetch && git worktree add .worktrees/<topic> -b <prefix>/<topic> origin/main`, naming the folder after the branch topic.
+- Run searches, tests and builds from inside your own worktree, so they don't read the other worktrees' copies.
+- After the branch is merged, remove its worktree and delete the local branch.
+
+### Private GPU Launcher
+
+- Never mention `gpu_run` (its name, path or flags) in anything committed or pushed outside the dotfiles repo: code, comments, docs, commit messages, PR text. Using it locally is fine.
+- More broadly, committed files say nothing about how GPUs are chosen or jobs scheduled: no "pick a free GPU", no `CUDA_VISIBLE_DEVICES=<gpu>` usage prefixes, no queue or wait times, no tmux advice. Running jobs is left fully manual. Keep that knowledge local (agent memory).
+- Files other users on a server can read (shared project folders, outputs, logs, notes) follow the same rule: keep launcher mentions out of them.
+
 ### Collaborative Repos (Overleaf)
 
 - If a repo's remote is Overleaf (`git.overleaf.com`), assume co-authors are editing it at the same time. Run `git pull --rebase` before starting and again before every push. Resolve conflicts by keeping both sides' intent; never drop a collaborator's text. Never force-push. If a conflict is in prose you can't judge, stop and show it to the user.
