@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+"""Codex status line that mirrors the Claude Code ccstatusline setup.
+
+Same three rows, labels and 256-color palette as ~/.config/ccstatusline/settings.json,
+plus Codex's usage limits at the end of row 2:
+
+  Model: <model>  Thinking: <effort>  cwd: <dir>  ⎇ <branch>  (+ins,-del)
+  ↻ <compactions>  Context: ▓▓▓░░░░░░░ 50k/872k (6%)  Cost: $0.00  5h: 12% (3:40pm)  Week: 30% (Mon)
+  Skill: <last skill>  Session ID: <id>
+
+Codex has no command-backed status line like Claude Code's. It draws what a small MCP
+server returns, so this is one: newline-delimited JSON-RPC over stdio, standard library
+only. Codex starts it (mcp_servers.statusline in ~/.codex/config.toml), sends the thread's
+state with each read, about once a second, and renders the returned UI tree. Switch back
+to the built-in line with /statusline.
+
+Codex's state has no git info, compaction count or last skill, and reports a cost only on
+some plans. Git comes from `git`; the rest from the thread's session log, which is read
+incrementally. Without a reported cost, the log's token counts are priced at API list
+prices (LiteLLM's catalog, cached for a day in ~/.cache/codex-statusline/), like Claude
+Code's figure: not what a subscription bills. It covers this thread only, not its
+subagents, and ignores the fast-mode surcharge.
+
+Usage:
+  codex-statusline                      # MCP server on stdin/stdout (how Codex runs it)
+  codex-statusline --preview [THREAD]   # print the rows once, with sample numbers
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+URI = "ui://statusline/footer"
+STATE_KEY = "com.openai/codex-statusline-state"
+CODEX_HOME = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+
+# The xterm 256-color values ccstatusline uses, as hex.
+MODEL = "#008787"    # 30
+CWD = "#875f87"      # 96
+GIT = "#87afff"      # 111
+CONTEXT = "#d7af00"  # 178
+COST = "#5faf00"     # 70
+META = "#5f5f5f"     # 59
+
+BAR_CELLS = 10
+GIT_REFRESH_S = 5     # ccstatusline's gitCacheTtlSeconds
+GIT_TIMEOUT_S = 10    # per git command, in the background
+GIT_FIRST_WAIT_S = 0.5
+
+PRICE_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
+PRICE_CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "codex-statusline/prices.json"
+PRICE_MAX_AGE_S = 86400
+PRICE_RETRY_S = 600
+LONG_INPUT = 272_000  # a request with more input than this is billed at the higher rate
+
+TOOL = {
+    "name": "footer",
+    "title": "ccstatusline style",
+    "description": "Draws the Codex status line. Not useful to call.",
+    "inputSchema": {"type": "object", "properties": {}},
+    "_meta": {"openai/ui": {"entrypoints": [{"type": "statusline", "resourceUri": URI}]}},
+}
+
+
+# --- git -------------------------------------------------------------------------------
+
+def git(cwd, *args):
+    """Output of a git command, or None if it failed."""
+    try:
+        run = subprocess.run(
+            ["git", *args], cwd=cwd, capture_output=True, text=True, errors="replace",
+            stdin=subprocess.DEVNULL, timeout=GIT_TIMEOUT_S,
+            # Don't take the index lock while the agent may be committing.
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return run.stdout.strip() if run.returncode == 0 else None
+
+
+def git_segments(cwd):
+    """Branch and change counts, worded as ccstatusline does."""
+    if git(cwd, "rev-parse", "--is-inside-work-tree") != "true":
+        return ["⎇ no git", "(no git)"]
+    branch = git(cwd, "branch", "--show-current") or git(cwd, "rev-parse", "--short", "HEAD")
+    # Unstaged plus staged, like ccstatusline.
+    stats = [git(cwd, "diff", "--shortstat"), git(cwd, "diff", "--cached", "--shortstat")]
+    segments = [f"⎇ {branch or 'no git'}"]
+    if None not in stats:
+        text = "\n".join(stats)
+        added = sum(map(int, re.findall(r"(\d+) insertion", text)))
+        deleted = sum(map(int, re.findall(r"(\d+) deletion", text)))
+        segments.append(f"(+{added},-{deleted})")
+    return segments
+
+
+class GitCache:
+    """Runs git off the main thread, so a slow repo never holds up the status line."""
+
+    def __init__(self):
+        self.entries = {}  # cwd -> {"value", "at", "worker"}
+
+    def get(self, cwd):
+        entry = self.entries.setdefault(cwd, {"value": [], "at": None, "worker": None})
+        worker = entry["worker"]
+        busy = worker is not None and worker.is_alive()
+        stale = entry["at"] is None or time.monotonic() - entry["at"] >= GIT_REFRESH_S
+        if stale and not busy:
+            worker = entry["worker"] = threading.Thread(
+                target=self._refresh, args=(cwd, entry), daemon=True)
+            worker.start()
+            if entry["at"] is None:
+                worker.join(GIT_FIRST_WAIT_S)
+        return entry["value"]
+
+    @staticmethod
+    def _refresh(cwd, entry):
+        entry["value"] = git_segments(cwd)
+        entry["at"] = time.monotonic()
+
+
+# --- prices ----------------------------------------------------------------------------
+
+class Prices:
+    """LiteLLM's OpenAI prices, refreshed at most daily, in the background."""
+
+    def __init__(self):
+        self.models = {}
+        self.loaded = None     # mtime of the cache file in memory
+        self.tried = None
+
+    def get(self):
+        try:
+            mtime = PRICE_CACHE.stat().st_mtime
+            if mtime != self.loaded:
+                self.models, self.loaded = json.loads(PRICE_CACHE.read_text()), mtime
+        except (OSError, ValueError):
+            mtime = 0
+        now = time.monotonic()
+        if time.time() - mtime > PRICE_MAX_AGE_S and (self.tried is None or now - self.tried > PRICE_RETRY_S):
+            self.tried = now
+            threading.Thread(target=self._download, daemon=True).start()
+        return self.models
+
+    @staticmethod
+    def _download():
+        try:
+            with urllib.request.urlopen(PRICE_URL, timeout=15) as reply:
+                catalog = json.loads(reply.read())
+            models = {
+                name: {k: v for k, v in info.items() if "cost_per_token" in k or "token_cost" in k}
+                for name, info in catalog.items() if info.get("litellm_provider") == "openai"
+            }
+            if not models:
+                return
+            PRICE_CACHE.parent.mkdir(parents=True, exist_ok=True)
+            partial = PRICE_CACHE.with_name(f"prices.{os.getpid()}.tmp")  # other sessions may be writing
+            partial.write_text(json.dumps(models))
+            partial.replace(PRICE_CACHE)
+        except Exception:  # offline, or the format changed: keep the old copy
+            pass
+
+
+def list_price(usage, prices):
+    """USD for {(model, long input?): [fresh, cached, written, output] tokens}; None if unpriced."""
+    total = 0
+    for (model, long_input), counts in usage.items():
+        price = prices.get(model) or {}
+
+        def rate(key, default=None):
+            base = price.get(key, default)
+            return price.get(f"{key}_above_272k_tokens", base) if long_input else base
+
+        fresh, output = rate("input_cost_per_token"), rate("output_cost_per_token")
+        if fresh is None or output is None:
+            return None
+        rates = (fresh, rate("cache_read_input_token_cost", fresh),
+                 rate("cache_creation_input_token_cost", fresh), output)
+        total += sum(count * (each or 0) for count, each in zip(counts, rates))
+    return total
+
+
+# --- session log -----------------------------------------------------------------------
+
+SKILL_BLOCK = re.compile(r"<skill>\s*<name>([^<]+)</name>")   # the user named the skill
+SKILL_FILE = re.compile(r"([\w.-]+)/SKILL\.md")                # the agent opened it
+
+
+class SessionLog:
+    """Compaction count, last skill and token usage, reading only what was appended since last time."""
+
+    def __init__(self, thread_id):
+        self.thread_id = thread_id
+        self.path = None
+        self.offset = 0
+        self.compactions = 0
+        self.skill = None
+        self.usage = {}
+
+    def update(self):
+        if self.path is None or not self.path.exists():
+            # Thread IDs are UUIDs; anything else must not reach the glob.
+            if not re.fullmatch(r"[0-9a-fA-F-]+", self.thread_id):
+                return
+            self.path = next(CODEX_HOME.glob(f"sessions/*/*/*/rollout-*{self.thread_id}.jsonl"), None)
+            self._reset()
+        if self.path is None:  # not written until the first message
+            return
+        try:
+            with open(self.path, "rb") as log:
+                if os.fstat(log.fileno()).st_size < self.offset:  # rewritten
+                    self._reset()
+                log.seek(self.offset)
+                for line in log:
+                    if not line.endswith(b"\n"):  # still being written
+                        break
+                    self.offset += len(line)
+                    self._scan(line)
+        except OSError:
+            pass
+
+    def _reset(self):
+        self.offset = self.compactions = 0
+        self.skill = None
+        self.usage = {}
+
+    def _scan(self, line):
+        # Lines can be megabytes, so parse only the ones that can matter.
+        if not any(mark in line for mark in (b'"compacted"', b'"token_usage_record"', b"SKILL.md", b"<skill>")):
+            return
+        try:
+            record = json.loads(line)
+            payload = record.get("payload") or {}
+            kind = payload.get("type")
+        except (ValueError, AttributeError):
+            return
+        if record.get("type") == "compacted":
+            self.compactions += 1
+        elif record.get("type") == "token_usage_record":
+            self._add_usage(payload)
+        elif record.get("type") != "response_item":
+            return
+        elif kind == "message" and payload.get("role") == "user":
+            text = "\n".join(c.get("text") or "" for c in payload.get("content") or [])
+            names = SKILL_BLOCK.findall(text) if text.lstrip().startswith("<skill>") else []
+            if names:
+                self.skill = names[-1].strip()
+        elif kind in ("function_call", "custom_tool_call"):
+            names = SKILL_FILE.findall(str(payload.get("arguments") or payload.get("input") or ""))
+            if names:
+                self.skill = names[-1]
+
+
+    def _add_usage(self, payload):
+        # A forked thread's log can carry its parent's records.
+        if payload.get("thread_id") != self.thread_id:
+            return
+        used = payload.get("usage") or {}
+        # Input includes cached tokens; output includes reasoning.
+        total, cached, written, output = (used.get(key) or 0 for key in (
+            "input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens"))
+        counts = self.usage.setdefault((payload.get("model"), total > LONG_INPUT), [0, 0, 0, 0])
+        for i, count in enumerate((max(0, total - cached - written), cached, written, output)):
+            counts[i] += count
+
+
+# --- rendering -------------------------------------------------------------------------
+
+def tokens(count):
+    """1234 -> 1k, 1000000 -> 1.0M (ccstatusline's format)."""
+    if count >= 999_500:
+        return f"{count / 1e6:.1f}M"
+    return f"{count / 1000:.0f}k" if count >= 1000 else str(int(count))
+
+
+def context_segment(context):
+    used, total = context.get("used_tokens") or 0, context.get("context_window_size")
+    if not total:
+        return f"Context: {tokens(used)}"
+    share = min(1, max(0, used / total))
+    filled = int(share * BAR_CELLS + 0.5)
+    bar = "▓" * filled + "░" * (BAR_CELLS - filled)
+    return f"Context: {bar} {tokens(used)}/{tokens(total)} ({share * 100:.0f}%)"
+
+
+def cost_segment(reported, usage, prices):
+    """Codex's own figure when the plan has one, else list prices; None if neither is known."""
+    usd = reported.get("total_cost_usd")
+    if usd is None:
+        usd = list_price(usage, prices)
+    if usd is not None:
+        return f"Cost: ${usd:.2f}"
+    if reported.get("total_credits") is not None:
+        return f"Cost: {reported['total_credits']:.2f} credits"
+    return None
+
+
+def limit_segments(rate_limits):
+    """Usage limits of the main Codex allowance, e.g. "5h: 12% (3:40pm)"."""
+    limits = next((r for r in rate_limits if r.get("limit_id") == "codex"), None)
+    limits = limits or next(iter(rate_limits), {})
+    segments = []
+    for key in ("primary_limit", "secondary_limit"):
+        window = limits.get(key)
+        if not window:
+            continue
+        minutes = window.get("window_minutes")
+        if not minutes:
+            label = "Limit"
+        elif minutes >= 1440:
+            days = round(minutes / 1440)
+            label = "Week" if days == 7 else f"{days}d"
+        else:
+            label = f"{round(minutes / 60)}h" if minutes >= 60 else f"{minutes}m"
+        text = f"{label}: {window.get('used_percent') or 0:.0f}%"
+        resets_at = window.get("resets_at")
+        if resets_at and resets_at > time.time():
+            at = time.localtime(resets_at)
+            clock = time.strftime("%I:%M%p", at).lstrip("0").lower()
+            soon = resets_at - time.time() < 86400
+            text += f" ({clock if soon else time.strftime('%a', at)})"
+        segments.append(text)
+    return segments
+
+
+def row(segments):
+    return {
+        "type": "row",
+        "props": {"gap": 2, "rowGap": 0, "wrap": "wrap"},
+        "children": [
+            {"type": "text", "props": {"color": color}, "children": [text]}
+            for color, text in segments
+        ],
+    }
+
+
+class StatusLine:
+    def __init__(self):
+        self.git = GitCache()
+        self.prices = Prices()
+        self.logs = {}
+
+    def rows(self, state):
+        thread = state.get("thread") or {}
+        model = thread.get("model") or {}
+        usage = thread.get("usage") or {}
+        thread_id = thread.get("id") or ""
+        cwd = (thread.get("workspace") or {}).get("cwd") or ""
+        log = self.logs.setdefault(thread_id, SessionLog(thread_id))
+        log.update()
+
+        thinking = model.get("reasoning_level") or "default"
+        if model.get("service_tier") not in (None, "normal"):
+            thinking += f" ({model.get('service_tier_display_name') or model['service_tier']})"
+        first = [
+            (MODEL, f"Model: {model.get('display_name') or model.get('id') or 'default'}"),
+            (MODEL, f"Thinking: {thinking}"),
+        ]
+        if cwd:
+            first.append((CWD, f"cwd: {cwd}"))
+            first += [(GIT, text) for text in self.git.get(cwd)]
+        second = [
+            (CONTEXT, f"↻ {log.compactions}"),
+            (CONTEXT, context_segment(usage.get("context") or {})),
+        ]
+        cost = cost_segment(usage.get("cost") or {}, log.usage, self.prices.get())
+        if cost:
+            second.append((COST, cost))
+        limits = (state.get("account") or {}).get("rate_limits") or []
+        second += [(META, text) for text in limit_segments(limits)]
+        third = [(META, f"Skill: {log.skill or 'none'}")]
+        if thread_id:
+            third.append((META, f"Session ID: {thread_id}"))
+        return [first, second, third]
+
+    def tree(self, state):
+        return {"type": "col", "props": {"gap": 0}, "children": [row(r) for r in self.rows(state)]}
+
+
+# --- MCP server ------------------------------------------------------------------------
+
+def respond(status_line, method, params):
+    if method == "initialize":
+        return {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {"tools": {}, "resources": {}},
+            "serverInfo": {"name": "statusline", "version": "1.0"},
+        }
+    if method == "ping":
+        return {}
+    if method == "tools/list":
+        return {"tools": [TOOL]}
+    if method == "tools/call":
+        return {"content": [{"type": "text", "text": f"The status line resource is {URI}."}]}
+    if method == "resources/list":
+        return {"resources": [{"name": "footer", "uri": URI, "mimeType": "application/json"}]}
+    if method == "resources/templates/list":
+        return {"resourceTemplates": []}
+    if method == "resources/read":
+        if params.get("uri") != URI:
+            raise ValueError("Unknown resource URI")
+        state = (params.get("_meta") or {}).get(STATE_KEY) or {}
+        try:
+            tree = status_line.tree(state)
+        except Exception as error:  # an error reply would stop Codex's reader for good
+            tree = {"type": "text", "children": [f"status line error: {error!r}"[:200]]}
+        text = json.dumps(tree, ensure_ascii=False)
+        return {"contents": [{"uri": URI, "mimeType": "application/json", "text": text}]}
+    raise KeyError(method)
+
+
+def serve():
+    status_line = StatusLine()
+    for line in sys.stdin.buffer:
+        reply = {"jsonrpc": "2.0", "id": None}
+        try:
+            request = json.loads(line)
+            if "id" not in request:  # notification
+                continue
+            reply["id"] = request["id"]
+            reply["result"] = respond(status_line, request["method"], request.get("params") or {})
+        except json.JSONDecodeError:
+            reply["error"] = {"code": -32700, "message": "Parse error"}
+        except KeyError:
+            reply["error"] = {"code": -32601, "message": "Method not found"}
+        except (TypeError, ValueError, AttributeError):
+            reply["error"] = {"code": -32602, "message": "Invalid parameters"}
+        sys.stdout.buffer.write(json.dumps(reply, ensure_ascii=False).encode() + b"\n")
+        sys.stdout.buffer.flush()
+
+
+def preview(thread_id):
+    now = time.time()
+    state = {
+        "account": {"rate_limits": [{
+            "limit_id": "codex",
+            "primary_limit": {"used_percent": 12, "window_minutes": 300, "resets_at": now + 7200},
+            "secondary_limit": {"used_percent": 30, "window_minutes": 10080, "resets_at": now + 3e5},
+        }]},
+        "thread": {
+            "id": thread_id,
+            "model": {"display_name": "GPT-6.3 Astra", "reasoning_level": "medium"},
+            "workspace": {"cwd": os.getcwd()},
+            "usage": {"context": {"used_tokens": 190000, "context_window_size": 872000},
+                      "cost": {"total_cost_usd": 1.234}},
+        },
+    }
+    status_line = StatusLine()
+    status_line.rows(state)
+    status_line.git.entries[os.getcwd()]["worker"].join()  # a slow repo misses the first draw
+    for segments in status_line.rows(state):
+        print("  ".join(
+            "\033[38;2;{};{};{}m{}\033[0m".format(*bytes.fromhex(color[1:]), text)
+            for color, text in segments))
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--preview"]:
+        preview(sys.argv[2] if len(sys.argv) > 2 else "00000000-0000-0000-0000-000000000000")
+    elif len(sys.argv) > 1:
+        print(__doc__.strip())
+    else:
+        serve()

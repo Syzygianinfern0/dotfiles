@@ -13,5 +13,10 @@
 {{- $c = setValueAtPath "memories.use_memories" true $c -}}
 {{- $c = setValueAtPath "tui.status_line" (list "model-with-reasoning" "git-branch" "pull-request-number" "branch-changes" "context-used" "context-window-size" "fast-mode" "estimated-thread-cost" "project-name" "five-hour-limit" "weekly-limit") $c -}}
 {{- $c = setValueAtPath "tui.status_line_use_colors" true $c -}}
+{{- /* ccstatusline look-alike, drawn by ~/bin/codex-statusline; tui.status_line above is the fallback in /statusline. */ -}}
+{{- $c = setValueAtPath "mcp_servers.statusline.command" (joinPath .chezmoi.homeDir "bin/codex-statusline") $c -}}
+{{- /* Hide its placeholder tool from the model. */ -}}
+{{- $c = setValueAtPath "mcp_servers.statusline.omit_tools_from" (list "direct" "deferred" "code_mode") $c -}}
+{{- $c = setValueAtPath "tui.status_line_provider" (dict "server" "statusline" "tool" "footer") $c -}}
 {{- $c = setValueAtPath "mcp_servers.openaiDeveloperDocs.url" "https://developers.openai.com/mcp" $c -}}
 {{- toToml $c -}}

@@ -64,13 +64,13 @@ Enforced for **Claude**: model (`opus[1m]`, the 1M context window), effort (per 
 
 Claude's `attribution` is set to empty strings for both commits and PRs, which turns off the `Co-Authored-By: Claude` trailer and the "🤖 Generated with Claude Code" footer it adds by default. Codex has no counterpart: it adds no attribution of its own. The no-attribution rule in `~/.ai/instructions.md` covers both agents.
 
-Enforced for **Codex**: model and reasoning effort, `model_context_window = 872000` (the largest Codex allows; the default is 272K or 500K by model, and input over 272K bills at a higher rate), subagents (`agents.enabled = true`) and memories features, the built-in status line items, and the OpenAI developer-docs MCP server. The deprecated `features.multi_agent` key is removed on apply; subagent implementation selection uses the client's defaults. Claude Code enables subagents without an equivalent configuration switch.
+Enforced for **Codex**: model and reasoning effort, `model_context_window = 872000` (the largest Codex allows; the default is 272K or 500K by model, and input over 272K bills at a higher rate), subagents (`agents.enabled = true`) and memories features, the status line (below; the built-in items stay set as a fallback), and the OpenAI developer-docs MCP server. The deprecated `features.multi_agent` key is removed on apply; subagent implementation selection uses the client's defaults. Claude Code enables subagents without an equivalent configuration switch.
 
 Not managed for either: MCP servers and plugins you add in the apps, command allow rules (`~/.codex/rules/`), login state.
 
 ## Status line
 
-- **Codex** uses its built-in status line (`tui.status_line` in the config).
+- **Codex** uses [`~/bin/codex-statusline`](../bin/executable_codex-statusline), which copies the ccstatusline layout (same three rows, labels and colors) and adds the 5-hour and weekly usage limits to row 2. Codex can't run a command for its status line, only read one from an MCP server, so the script is a small MCP server that Codex starts itself (`mcp_servers.statusline`, selected by `tui.status_line_provider`). Its placeholder tool is hidden from the model with `omit_tools_from`. If you change the ccstatusline layout, change the script to match. `codex-statusline --preview` prints the rows with sample numbers. Cost is an estimate at API list prices for the current thread when Codex doesn't report one. The built-in line (`tui.status_line`) stays configured as the fallback: `/statusline` → **Choose a status line provider** → **Default status line**, until the next `chezmoi apply`.
 - **Claude** uses [ccstatusline](https://github.com/sirmalloc/ccstatusline), configured by [`dot_config/ccstatusline/settings.json`](../dot_config/ccstatusline/settings.json) (the same on every machine). ccstatusline is a Node script: on macOS it comes from Homebrew; on Linux the template looks for it under `~/.local/opt/node-*/bin/`. If it isn't found, the status line and its hooks are simply left out of `settings.json`. Nothing installs Node or ccstatusline on Linux yet.
 
 ## Memory
@@ -136,7 +136,7 @@ imagegen -p "..." --id name         # one-off prompt
 
 Skills, scripts, instructions and settings should work the same in both agents. Write them agent-neutrally: "the agent" rather than a product name, no tool names that only one agent has, shared files in `~/.ai/` or `~/bin`, and both `~/.claude` and `~/.codex` handled when reading agent data. A setting for one agent gets its counterpart in the other, or a note here on why there isn't one. Both agents are told this in the shared instructions.
 
-Current exceptions, because only one agent has the feature: the `draft-goal-condition` skill (Codex `/goal`), the `cursor-canvas` skill (Codex + Cursor), the status line (ccstatusline for Claude, built-in for Codex), and `rc-projects` (Claude Code Remote Control; Codex has no counterpart, though its sessions count toward the ranking).
+Current exceptions, because only one agent has the feature: the `draft-goal-condition` skill (Codex `/goal`), the `cursor-canvas` skill (Codex + Cursor), the status line (ccstatusline for Claude, `codex-statusline` for Codex, same layout), and `rc-projects` (Claude Code Remote Control; Codex has no counterpart, though its sessions count toward the ranking).
 
 ## Rolling out a change
 
